@@ -69,6 +69,7 @@ const CORE_STEP_KEYS: Array<keyof QuickExportSteps> = [
   "gerber",
   "asm",
   "smt",
+  "placement",
   "pdf",
   "dxf",
   "ipc"
@@ -208,6 +209,7 @@ export function ExportConfigPanel({
         gerber: true,
         asm: true,
         smt: true,
+        placement: true,
         pdf: true,
         dxf: true,
         ipc: true
@@ -229,6 +231,7 @@ export function ExportConfigPanel({
         gerber: true,
         asm: false,
         smt: false,
+        placement: false,
         pdf: false,
         dxf: false,
         ipc: false

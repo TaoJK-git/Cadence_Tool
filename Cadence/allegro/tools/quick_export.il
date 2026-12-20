@@ -2704,6 +2704,39 @@ prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind m
 )
 )
 
+/* Step: Export native Allegro Placement Report text (plctxt) for CSV conversion. */
+procedure( boomflow_QTE_Step_ExportPlacementReport(outDir pcbname)
+prog((norm rawPath logDir fSize ok cmd)
+	unless(axlDBGetDesign()
+		return(boomflow_QTE_JsonErr("No design is open."))
+	)
+	norm = boomflow_QTE_StripTrailingSlash(outDir)
+	boomflow_QTE_EnsureDir(norm)
+	rawPath = strcat(norm "/" pcbname "_place_txt.txt")
+	when(isFile(rawPath) errset(deleteFile(rawPath) nil))
+	logDir = strcat(boomflow_QTE_StripTrailingSlash(boomflow_QTE_WorkDir()) "/LogFile")
+	boomflow_QTE_EnsureDir(logDir)
+
+	errset(axlShell("set noconfirm") nil)
+	cmd = sprintf(nil "plctxt out setwindow form.plctxt FORM plctxt body_center YES FORM plctxt browse fillin %L" rawPath)
+	axlShell(cmd)
+	axlShell("FORM plctxt execute")
+	axlShell("FORM plctxt cancel")
+	errset(axlShell("unset noconfirm") nil)
+
+	fSize = if(isFile(rawPath) then fileLength(rawPath) else 0)
+	ok = fSize > 0
+	return(strcat(
+		"{"
+		"\"ok\":" boomflow_QTE_JsonBool(ok) ","
+		"\"file\":" boomflow_QTE_JsonStr(rawPath) ","
+		"\"sizeBytes\":" boomflow_QTE_JsonInt(fSize) ","
+		"\"logDir\":" boomflow_QTE_JsonStr(logDir)
+		"}"
+	))
+)
+)
+
 /* Step: Export Top + Bottom DXF with tracked non-destructive hole outlines, fixed oval slots, cutout & optional place_bound. */
 procedure( boomflow_QTE_Step_ExportDxf(dxfDir pcbname outlineClass includeCutout includePlaceBound)
 prog((dxfNorm workDir designPath logDir oClass incCut incPb createdShapes cnvPath outPort dxfFile okAll outFiles side)

@@ -76,6 +76,10 @@
     "protel_std": {
       "label": "通用 Protel",
       "desc": "英制 2:5 + .GTL/.GBL 标准后缀 + ZIP"
+    },
+    "telink": {
+      "label": "Telink专用",
+      "desc": "Gerber + 钻孔 + 双面装配 PDF + Placement CSV"
     }
   },
   "exportSteps": {
@@ -92,6 +96,8 @@
     "asmDesc": "导出 ADT / ADB 装配参考层",
     "smt": "SMT 贴片包",
     "smtDesc": "钢网 + 嘉立创/通用标准 CPL & BOM CSV",
+    "placement": "Placement Report CSV",
+    "placementDesc": "调用 Cadence Placement Report 输出器件坐标 CSV（mm）",
     "pdf": "双面装配 PDF",
     "pdfDesc": "输出 4 份黑白 PDF：Top/Bottom × Ref/Value（丝印/焊盘/板框）",
     "dxf": "结构 DXF",

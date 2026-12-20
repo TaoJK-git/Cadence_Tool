@@ -76,6 +76,10 @@
     "protel_std": {
       "label": "Protel Standard",
       "desc": "Inch 2:5 + .GTL/.GBL standard + ZIP"
+    },
+    "telink": {
+      "label": "Telink Dedicated",
+      "desc": "Gerber + drill + dual-side PDF + Placement CSV"
     }
   },
   "exportSteps": {
@@ -92,6 +96,8 @@
     "asmDesc": "Export ADT / ADB assembly Gerber films",
     "smt": "SMT Package",
     "smtDesc": "Paste + JLCPCB/Standard CPL & BOM CSV",
+    "placement": "Placement Report CSV",
+    "placementDesc": "Run Cadence Placement Report and export component coordinates as CSV (mm)",
     "pdf": "Dual-Side PDF",
     "pdfDesc": "Four black & white PDFs: Top/Bottom x Ref/Value (silk, pads, outline)",
     "dxf": "Mechanical DXF",
