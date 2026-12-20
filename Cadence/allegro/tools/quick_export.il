@@ -2635,7 +2635,7 @@ prog((outNorm workDir designPath logDir members targetFilm ef outBase outPdf ok 
 /* Step: Export four fixed black & white silkscreen PDFs.
    pdfMode and outlineClass are kept only for backward compatibility with the caller. */
 procedure( boomflow_QTE_Step_ExportPdf(pdfDir pcbname pdfMode outlineClass)
-prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind layers filmName jobs outFiles okAll job film outBase outPdf)
+prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind mirrorFlag layers filmName jobs outFiles okAll job film outBase outPdf)
 	unless(axlDBGetDesign()
 		return(boomflow_QTE_JsonErr("No design is open."))
 	)
@@ -2666,7 +2666,9 @@ prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind l
 		layers = boomflow_QTE_BuildPdfFilmLayers(side kind)
 		when(length(layers) > 0
 			filmName = strcat("BF_PDF_" upperCase(pdfName))
-			axlfcreate(filmName list(0 0 0 uw 0 1 0 0 0 0 0 0 0) layers)
+			; axlfcreate list slot 7 is Film mirrored; mirror Bottom so text reads correctly.
+			mirrorFlag = if(upperCase(side) == "BOTTOM" then 1 else 0)
+			axlfcreate(filmName list(0 0 0 uw 0 1 mirrorFlag 0 0 0 0 0 0) layers)
 			jobs = append1(jobs list(filmName strcat(pdfNorm "/" pdfName)))
 		)
 	)
