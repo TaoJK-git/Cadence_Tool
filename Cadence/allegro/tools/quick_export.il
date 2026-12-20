@@ -1792,29 +1792,25 @@ let((oClass ncLayers msc)
 )
 )
 
-/* Build layer set for one of the four black & white silkscreen PDFs.
-   kind = "ref"   -> board silk + package silk + refdes + pads
-   kind = "value" -> package silk + component value + pads                       */
-procedure( boomflow_QTE_BuildPdfFilmLayers(outlineClass side kind)
-let((oClass upSide layers compLayer)
-	oClass = boomflow_QTE_ResolveOutlineClass(outlineClass)
+/* Build the exact layer set for one of the four black & white silkscreen PDFs.
+   kind = "ref"   -> outline + board silk + package silk + refdes silk + pads
+   kind = "value" -> outline + package silk + pads + component silk            */
+procedure( boomflow_QTE_BuildPdfFilmLayers(side kind)
+let((upSide layers)
 	upSide = upperCase(if(stringp(side) then side else "TOP"))
-	layers = list(
-		strcat("BOARD GEOMETRY/" oClass)
-		strcat("PACKAGE GEOMETRY/SILKSCREEN_" upSide)
-		strcat("PIN/" upSide)
-	)
+	layers = list("BOARD GEOMETRY/OUTLINE")
 	if(lowerCase(kind) == "value" then
-		; User spelling first; real Allegro designs commonly use COMPONENT VALUE.
-		compLayer = strcat("COMPONENT/SILKSCREEN_" upSide)
-		unless(boomflow_QTE_LayerExists(compLayer)
-			compLayer = strcat("COMPONENT VALUE/SILKSCREEN_" upSide)
-		)
-		layers = append1(layers compLayer)
+		layers = append(layers list(
+			strcat("PACKAGE GEOMETRY/SILKSCREEN_" upSide)
+			strcat("PIN/" upSide)
+			strcat("COMPONENT/SILKSCREEN_" upSide)
+		))
 	else
 		layers = append(layers list(
 			strcat("BOARD GEOMETRY/SILKSCREEN_" upSide)
+			strcat("PACKAGE GEOMETRY/SILKSCREEN_" upSide)
 			strcat("REF DES/SILKSCREEN_" upSide)
+			strcat("PIN/" upSide)
 		))
 	)
 	boomflow_QTE_FilterExistingLayers(layers)
@@ -2635,10 +2631,10 @@ prog((outNorm workDir designPath logDir members targetFilm ef outBase outPdf ok 
 )
 )
 
-/* Step: Export four fixed black & white silkscreen assembly PDFs.
-   pdfMode is kept only for backward compatibility with the caller. */
+/* Step: Export four fixed black & white silkscreen PDFs.
+   pdfMode and outlineClass are kept only for backward compatibility with the caller. */
 procedure( boomflow_QTE_Step_ExportPdf(pdfDir pcbname pdfMode outlineClass)
-prog((pdfNorm workDir designPath logDir oClass curAcc uw specs spec pdfName side kind layers filmName jobs outFiles okAll job film outBase outPdf)
+prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind layers filmName jobs outFiles okAll job film outBase outPdf)
 	unless(axlDBGetDesign()
 		return(boomflow_QTE_JsonErr("No design is open."))
 	)
@@ -2650,7 +2646,6 @@ prog((pdfNorm workDir designPath logDir oClass curAcc uw specs spec pdfName side
 	workDir = boomflow_QTE_StripTrailingSlash(boomflow_QTE_WorkDir())
 	designPath = boomflow_QTE_DesignPath()
 	logDir = strcat(workDir "/LogFile")
-	oClass = boomflow_QTE_ResolveOutlineClass(outlineClass)
 
 	; Four dedicated films; ADT/ADB Gerber films stay untouched.
 	curAcc = boomflow_QTE_ToInt(car(errset(axlGetParam("paramDesign")->accuracy nil)) 2)
@@ -2667,7 +2662,7 @@ prog((pdfNorm workDir designPath logDir oClass curAcc uw specs spec pdfName side
 		pdfName = car(spec)
 		side = cadr(spec)
 		kind = caddr(spec)
-		layers = boomflow_QTE_BuildPdfFilmLayers(oClass side kind)
+		layers = boomflow_QTE_BuildPdfFilmLayers(side kind)
 		when(length(layers) > 0
 			filmName = strcat("BF_PDF_" upperCase(pdfName))
 			axlfcreate(filmName list(0 0 0 uw 0 1 0 0 0 0 0 0 0) layers)
