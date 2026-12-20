@@ -2193,6 +2193,11 @@ prog((artNorm workDir designPath designDir logDir gUnits iPl dPl sepPth doDbDoc
 	)
 
 	boomflow_QTE_CleanTempParams(artNorm)
+	; Re-emit the Gerber/NC drill parameter files into the CAM folder so they
+	; ship alongside the .art/.drl/.rou outputs (CleanTempParams removed the
+	; transient copies used during artwork/nctape/ncroute execution).
+	boomflow_QTE_WriteArtParam(artNorm gUnits iPl dPl)
+	boomflow_QTE_WriteNcParam(artNorm gUnits iPl dPl sepPth)
 	boomflow_QTE_ClearArtworkDir()
 	errset(axlShell("unset ads_sdart") nil)
 	errset(axlShell("unset noconfirm") nil)
