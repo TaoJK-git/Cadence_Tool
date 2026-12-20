@@ -1,0 +1,498 @@
+import { create } from "zustand";
+import { toast } from "sonner";
+import {
+  boomflowApi,
+  isNativeBridgeAvailable
+} from "@/features/boomflow/api/boomflow-api";
+import type {
+  AppFormState,
+  AutoDetectAllegroResult,
+  BridgeStatus,
+  CaptureBridgeStatus,
+  InstallResult,
+  LcscCadenceEnv,
+  LogEntry,
+  LogType,
+  ResolvedError
+} from "@/features/boomflow/types";
+import {
+  resolveError
+} from "@/features/boomflow/utils";
+import i18n from "@/i18n";
+
+// ── 默认值 ──
+
+const MAX_LOG_ENTRIES = 500;
+let bridgeStatusRefreshRequestId = 0;
+
+// ── Store 类型 ──
+
+interface AppState {
+  // 桥接可用性
+  bridgeAvailable: boolean;
+
+  // 设置
+  form: AppFormState;
+  setForm: (updater: AppFormState | ((prev: AppFormState) => AppFormState)) => void;
+
+  // 忙碌状态
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+
+  // 窗口状态
+  alwaysOnTop: boolean;
+
+  // 日志
+  logs: LogEntry[];
+  appendLog: (message: string, type?: LogType) => void;
+  clearLogs: () => void;
+
+  // 桥接状态
+  bridgeStatus: BridgeStatus | null;
+  captureBridgeStatus: CaptureBridgeStatus | null;
+
+  // Cadence 多版本环境状态
+  cadenceEnv: LcscCadenceEnv | null;
+  cadenceEnvLoading: boolean;
+
+  // ── Actions ──
+  loadSettings: () => Promise<AppFormState>;
+  saveSettings: () => Promise<void>;
+  refreshCadenceEnv: (opts?: { silent?: boolean }) => Promise<LcscCadenceEnv | null>;
+  switchCadenceVersion: (root: string) => Promise<LcscCadenceEnv | null>;
+  loadWindowState: () => Promise<void>;
+  closeWindow: () => Promise<void>;
+  minimizeWindow: () => Promise<void>;
+  toggleAlwaysOnTop: () => Promise<void>;
+
+  // 自动检测
+  autoDetectAllegro: (opts?: { silent?: boolean; persist?: boolean; preferredPath?: string }) => Promise<AutoDetectAllegroResult | null>;
+  autoDetectCapture: (opts?: { silent?: boolean; persist?: boolean; preferredPath?: string }) => Promise<AutoDetectAllegroResult | null>;
+
+  // 文件选择
+  pickExecutable: () => Promise<string | null>;
+  pickCaptureExecutable: () => Promise<string | null>;
+  pickDirectory: () => Promise<string | null>;
+
+  // 桥接状态刷新
+  refreshBridgeStatus: (opts?: { silent?: boolean }) => Promise<void>;
+  setAllegroBridgeTargetPort: (port: number | null) => Promise<void>;
+  setCaptureActiveDesign: (path: string | null) => Promise<void>;
+  setBridgeStatus: (s: BridgeStatus | null) => void;
+  setCaptureBridgeStatus: (s: CaptureBridgeStatus | null) => void;
+
+  // Settings 页面操作
+  setupBridge: (opts?: { cadenceRoot?: string; allegroExe?: string; captureExe?: string }) => Promise<InstallResult | null>;
+
+}
+
+// ── 辅助 ──
+
+function createBridgeUnavailableError(actionLabel: string): ResolvedError {
+  return {
+    code: "ELECTRON_API_UNAVAILABLE",
+    message: `${actionLabel} requires the BoomFlow desktop bridge.`,
+    detail: "Run this UI inside the BoomFlow desktop app."
+  };
+}
+
+function normalizeOptionalPath(value: string | null | undefined): string {
+  return String(value || "").trim();
+}
+
+function deriveCadenceRootFromExecutable(executablePath: string): string {
+  const normalized = normalizeOptionalPath(executablePath).replace(/\\/g, "/");
+  if (!normalized) return "";
+
+  const parts = normalized.split("/");
+  const spbIndex = parts.findIndex((part) => /^(?:SPB|OrCAD)[_-]?\d+(?:\.\d+)?(?:[_-]Lite)?$/i.test(part));
+  if (spbIndex >= 0) {
+    return parts.slice(0, spbIndex + 1).join("\\");
+  }
+
+  const toolsIndex = parts.findIndex((part) => part.toLowerCase() === "tools");
+  if (toolsIndex > 0) {
+    return parts.slice(0, toolsIndex).join("\\");
+  }
+
+  return parts.length > 1 ? parts.slice(0, -1).join("\\") : "";
+}
+
+// ── Store 创建 ──
+
+const STORE_SINGLETON_KEY = "__boomflowAppStoreSingleton__";
+
+function createAppStore() {
+  return create<AppState>((set, get) => {
+  function logError(resolved: ResolvedError): void {
+    const { appendLog } = get();
+    appendLog(`[error][${resolved.code}] ${resolved.message}`);
+    if (resolved.detail) appendLog(`[error-detail] ${resolved.detail}`);
+  }
+
+  function ensureBridgeOrNotify(actionLabel: string): boolean {
+    if (get().bridgeAvailable) return true;
+    const error = createBridgeUnavailableError(actionLabel);
+    get().appendLog(`[warn] ${error.message}`);
+    toast.info(i18n.t("store:bridgeUnavailable"), { description: error.message });
+    return false;
+  }
+
+  return {
+    // ── 初始状态 ──
+    bridgeAvailable: isNativeBridgeAvailable(),
+    form: { cadenceRoot: "", allegroExe: "", captureExe: "", aiProvider: "claude", aiBaseUrl: "", aiApiKey: "", aiModel: "" },
+    busy: false,
+    alwaysOnTop: false,
+    logs: [],
+    bridgeStatus: null,
+    captureBridgeStatus: null,
+    cadenceEnv: null,
+    cadenceEnvLoading: false,
+
+    // ── Setters ──
+    setForm: (updater) =>
+      set((s) => ({
+        form: typeof updater === "function" ? updater(s.form) : updater
+      })),
+    setBusy: (busy) => set({ busy }),
+    setBridgeStatus: (s) => set({ bridgeStatus: s }),
+    setCaptureBridgeStatus: (s) => set({ captureBridgeStatus: s }),
+
+    // ── 日志 ──
+    appendLog: (message, type = "system") =>
+      set((s) => {
+        const entry: LogEntry = { timestamp: Date.now(), type, message };
+        const next = [...s.logs, entry];
+        return { logs: next.length > MAX_LOG_ENTRIES ? next.slice(-MAX_LOG_ENTRIES) : next };
+      }),
+    clearLogs: () => set({ logs: [] }),
+
+    // ── Settings ──
+    loadSettings: async () => {
+      const settings = await boomflowApi.getSettings();
+      const form: AppFormState = {
+        cadenceRoot: settings.cadenceRoot || "",
+        allegroExe: settings.allegroExe || "",
+        captureExe: settings.captureExe || "",
+        aiProvider: ["claude","openai","doubao","qwen","zhipu","custom"].includes(settings.aiProvider) ? settings.aiProvider : "claude",
+        aiBaseUrl: settings.aiBaseUrl || "",
+        aiApiKey: settings.aiApiKey || "",
+        aiModel: settings.aiModel || ""
+      };
+      set({ form });
+      void get().refreshCadenceEnv({ silent: true });
+      return form;
+    },
+    refreshCadenceEnv: async ({ silent = false } = {}) => {
+      if (!get().bridgeAvailable) return null;
+      set({ cadenceEnvLoading: true });
+      try {
+        const env = await boomflowApi.getCadenceEnv();
+        set({ cadenceEnv: env });
+        return env;
+      } catch (error) {
+        if (!silent) {
+          logError(resolveError(error, "CADENCE_ENV_ERROR"));
+        }
+        return null;
+      } finally {
+        set({ cadenceEnvLoading: false });
+      }
+    },
+    switchCadenceVersion: async (root) => {
+      if (!ensureBridgeOrNotify("Switch Cadence version")) return null;
+      const trimmed = normalizeOptionalPath(root);
+      if (!trimmed) return null;
+      set({ cadenceEnvLoading: true });
+      try {
+        const env = await boomflowApi.switchCadenceVersion({ root: trimmed });
+        set((s) => ({
+          cadenceEnv: env,
+          form: {
+            ...s.form,
+            cadenceRoot: env.root || trimmed,
+            allegroExe: env.allegroExe || "",
+            captureExe: env.captureExe || ""
+          }
+        }));
+        get().appendLog(`[cadence] Switched active Cadence version to ${env.version || env.root} (${env.root})`);
+        void get().refreshBridgeStatus({ silent: true });
+        return env;
+      } catch (error) {
+        const resolved = resolveError(error, "SWITCH_CADENCE_VERSION_ERROR");
+        logError(resolved);
+        throw resolved;
+      } finally {
+        set({ cadenceEnvLoading: false });
+      }
+    },
+    saveSettings: async () => {
+      const { form } = get();
+      await boomflowApi.saveSettings({
+        cadenceRoot: form.cadenceRoot.trim(),
+        allegroExe: form.allegroExe.trim(),
+        captureExe: form.captureExe.trim(),
+        aiProvider: form.aiProvider,
+        aiBaseUrl: form.aiBaseUrl.trim(),
+        aiApiKey: form.aiApiKey.trim(),
+        aiModel: form.aiModel.trim()
+      });
+    },
+    loadWindowState: async () => {
+      const state = await boomflowApi.getWindowState();
+      set({ alwaysOnTop: Boolean(state.alwaysOnTop) });
+    },
+    // ── 窗口操作 ──
+    closeWindow: async () => {
+      if (!get().bridgeAvailable) return;
+      try {
+        await boomflowApi.closeWindow();
+      } catch (error) {
+        logError(resolveError(error, "WINDOW_CLOSE_ERROR"));
+      }
+    },
+    minimizeWindow: async () => {
+      if (!get().bridgeAvailable) return;
+      try {
+        await boomflowApi.minimizeWindow();
+      } catch (error) {
+        logError(resolveError(error, "WINDOW_MINIMIZE_ERROR"));
+      }
+    },
+    toggleAlwaysOnTop: async () => {
+      if (!get().bridgeAvailable) return;
+      try {
+        const state = await boomflowApi.setAlwaysOnTop(!get().alwaysOnTop);
+        set({ alwaysOnTop: Boolean(state.alwaysOnTop) });
+      } catch (error) {
+        logError(resolveError(error, "WINDOW_TOPMOST_ERROR"));
+      }
+    },
+
+    // ── 自动检测 ──
+    autoDetectAllegro: async ({ silent = false, persist = true, preferredPath = "" } = {}) => {
+      const { form, appendLog } = get();
+      try {
+        const result = await boomflowApi.autoDetectAllegro({
+          preferredPath: String(preferredPath || form.allegroExe || "").trim(),
+          timeoutMs: 9000
+        });
+        if (result.found && result.path) {
+          set((s) => ({ form: { ...s.form, allegroExe: result.path ?? "" } }));
+          if (persist) await boomflowApi.saveSettings({ allegroExe: result.path });
+          if (!silent) appendLog(`[detect] Allegro executable detected: ${result.path}`);
+        } else if (!silent) {
+          appendLog("[detect] No Allegro executable detected automatically.");
+        }
+        return result;
+      } catch (error) {
+        if (!silent) logError(resolveError(error, "AUTO_DETECT_ALLEGRO_ERROR"));
+        return null;
+      }
+    },
+    autoDetectCapture: async ({ silent = false, persist = true, preferredPath = "" } = {}) => {
+      const { form, appendLog } = get();
+      try {
+        const result = await boomflowApi.autoDetectCapture({
+          preferredPath: String(preferredPath || form.captureExe || "").trim(),
+          timeoutMs: 9000
+        });
+        if (result.found && result.path) {
+          set((s) => ({ form: { ...s.form, captureExe: result.path ?? "" } }));
+          if (persist) await boomflowApi.saveSettings({ captureExe: result.path });
+          if (!silent) appendLog(`[detect] Capture executable detected: ${result.path}`);
+        } else if (!silent) {
+          appendLog("[detect] No Capture executable detected automatically.");
+        }
+        return result;
+      } catch (error) {
+        if (!silent) logError(resolveError(error, "AUTO_DETECT_CAPTURE_ERROR"));
+        return null;
+      }
+    },
+
+    // ── 文件选择 ──
+    pickExecutable: async () => {
+      const selected = await boomflowApi.pickExecutable();
+      if (selected) set((s) => ({ form: { ...s.form, allegroExe: selected } }));
+      return selected;
+    },
+    pickCaptureExecutable: async () => {
+      const selected = await boomflowApi.pickExecutable();
+      if (selected) set((s) => ({ form: { ...s.form, captureExe: selected } }));
+      return selected;
+    },
+    pickDirectory: async () => {
+      return await boomflowApi.pickDirectory();
+    },
+
+    // ── 桥接状态 ──
+    refreshBridgeStatus: async ({ silent = false } = {}) => {
+      if (!get().bridgeAvailable) return;
+      const requestId = ++bridgeStatusRefreshRequestId;
+      const applyIfCurrent = (nextState: Partial<AppState>) => {
+        if (requestId === bridgeStatusRefreshRequestId) {
+          set(nextState);
+        }
+      };
+
+      const allegroStatus = boomflowApi
+        .getBridgeStatus()
+        .then((status) => applyIfCurrent({ bridgeStatus: status }))
+        .catch((error) => {
+          if (!silent && requestId === bridgeStatusRefreshRequestId) {
+            logError(resolveError(error, "BRIDGE_STATUS_ERROR"));
+          }
+        });
+
+      const captureStatus = boomflowApi
+        .getCaptureBridgeStatus()
+        .then((status) => applyIfCurrent({ captureBridgeStatus: status }))
+        .catch((error) => {
+          if (!silent && requestId === bridgeStatusRefreshRequestId) {
+            logError(resolveError(error, "CAPTURE_BRIDGE_STATUS_ERROR"));
+          }
+        });
+
+      await Promise.allSettled([allegroStatus, captureStatus]);
+    },
+
+    // ── 资源更新 ──
+    setAllegroBridgeTargetPort: async (port) => {
+      if (!ensureBridgeOrNotify("Select Allegro session")) return;
+      const previousStatus = get().bridgeStatus;
+      const previousSelectedPort = previousStatus?.selectedPort ?? null;
+
+      if (previousSelectedPort === port) {
+        return;
+      }
+
+      if (previousStatus) {
+        set({
+          bridgeStatus: {
+            ...previousStatus,
+            selectedPort: port
+          }
+        });
+      }
+
+      try {
+        const status = await boomflowApi.setAllegroBridgeTargetPort({ port });
+        set({ bridgeStatus: status });
+      } catch (error) {
+        if (previousStatus) {
+          set({ bridgeStatus: previousStatus });
+        }
+        const resolved = resolveError(error, "BRIDGE_STATUS_ERROR");
+        logError(resolved);
+        throw resolved;
+      }
+    },
+
+    setCaptureActiveDesign: async (path) => {
+      if (!ensureBridgeOrNotify("Select Capture design")) return;
+      const previousStatus = get().captureBridgeStatus;
+      const previousSelected = previousStatus?.selectedDesign ?? null;
+
+      if (previousSelected === path) {
+        return;
+      }
+
+      if (previousStatus) {
+        set({
+          captureBridgeStatus: {
+            ...previousStatus,
+            selectedDesign: path
+          }
+        });
+      }
+
+      try {
+        const status = await boomflowApi.setCaptureActiveDesign({ path });
+        set({ captureBridgeStatus: status });
+      } catch (error) {
+        if (previousStatus) {
+          set({ captureBridgeStatus: previousStatus });
+        }
+        const resolved = resolveError(error, "CAPTURE_BRIDGE_STATUS_ERROR");
+        logError(resolved);
+        throw resolved;
+      }
+    },
+
+    setupBridge: async (opts = {}) => {
+      if (!ensureBridgeOrNotify("Setup bridge")) return null;
+      const { autoDetectAllegro, autoDetectCapture, appendLog } = get();
+      set({ busy: true });
+      try {
+        const form = get().form;
+        const requestedCadenceRoot = normalizeOptionalPath(opts.cadenceRoot) || form.cadenceRoot.trim();
+        const requestedAllegroExe = normalizeOptionalPath(opts.allegroExe) || form.allegroExe.trim();
+        const requestedCaptureExe = normalizeOptionalPath(opts.captureExe) || form.captureExe.trim();
+
+        // 1. 用 cadenceRoot 作为 preferredPath 自动检测
+        const allegroPreferredPath = requestedCadenceRoot || requestedAllegroExe;
+        const capturePreferredPath = requestedCadenceRoot || requestedCaptureExe;
+        const [allegroResult, captureResult] = await Promise.all([
+          autoDetectAllegro({ silent: true, persist: false, preferredPath: allegroPreferredPath }),
+          autoDetectCapture({ silent: true, persist: false, preferredPath: capturePreferredPath })
+        ]);
+
+        // 2. 更新 form 中的路径
+        const allegroExe = allegroResult?.found && allegroResult.path ? allegroResult.path : requestedAllegroExe;
+        const captureExe = captureResult?.found && captureResult.path ? captureResult.path : requestedCaptureExe;
+
+        // 3. 从检测到的路径提取 Cadence 根目录
+        const cadenceRoot =
+          requestedCadenceRoot ||
+          deriveCadenceRootFromExecutable(allegroExe) ||
+          deriveCadenceRootFromExecutable(captureExe) ||
+          form.cadenceRoot.trim();
+
+        set((s) => ({ form: { ...s.form, cadenceRoot, allegroExe, captureExe } }));
+
+        if (allegroResult?.found) appendLog(`[setup] Allegro detected: ${allegroResult.path}`);
+        else appendLog("[setup] Allegro not found from cadence root.");
+        if (captureResult?.found) appendLog(`[setup] Capture detected: ${captureResult.path}`);
+        else appendLog("[setup] Capture not found from cadence root.");
+        if (cadenceRoot) appendLog(`[setup] Cadence root: ${cadenceRoot}`);
+
+        // 4. 保存设置
+        await boomflowApi.saveSettings({
+          cadenceRoot,
+          allegroExe,
+          captureExe
+        });
+
+        // 5. 安装桥接
+        const installResult = await boomflowApi.runInstall();
+        await get().refreshCadenceEnv({ silent: true });
+        return installResult;
+      } catch (error) {
+        const resolved = resolveError(error, "SETUP_BRIDGE_ERROR");
+        appendLog(`[setup] Bridge setup failed: ${resolved.message}`);
+        throw resolved;
+      } finally {
+        set({ busy: false });
+      }
+    }
+  };
+  });
+}
+
+type AppStoreHook = ReturnType<typeof createAppStore>;
+
+export const useAppStore: AppStoreHook = (() => {
+  if (import.meta.env.DEV && typeof globalThis !== "undefined") {
+    const host = globalThis as Record<string, unknown>;
+    const existing = host[STORE_SINGLETON_KEY] as AppStoreHook | undefined;
+    if (existing) {
+      return existing;
+    }
+    const created = createAppStore();
+    host[STORE_SINGLETON_KEY] = created;
+    return created;
+  }
+  return createAppStore();
+})();

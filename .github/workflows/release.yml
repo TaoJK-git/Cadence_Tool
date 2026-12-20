@@ -1,0 +1,201 @@
+name: Release BoomFlow Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<version> from tauri.conf.json)"
+        required: false
+        default: ""
+      release_notes:
+        description: "Release notes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: Frontend/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build (reuse main release cache)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "Frontend/src-tauri -> target"
+          shared-key: "boomflow-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+          cache-dependency-path: |
+            Backend/go.sum
+            Native/cadence_bridge_server/go.mod
+
+      - name: Test native Cadence bridge server
+        working-directory: Native/cadence_bridge_server
+        run: go test -v ./...
+
+      - name: Test self-hosted OTA backend
+        working-directory: Backend
+        run: go test ./...
+
+      - name: Install frontend dependencies
+        working-directory: Frontend
+        run: npm ci
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $conf = Get-Content Frontend/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = "$($conf.version)".Trim()
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}".Trim() -ne "") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notesFile = "docs/releases/$tag.md"
+          if (Test-Path $notesFile) {
+            "notes_file=$notesFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "notes_file=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Build Windows installer, portable & updater artifacts
+        working-directory: Frontend
+        shell: pwsh
+        env:
+          BOOMFLOW_GITHUB_REPO: ${{ github.repository }}
+          BOOMFLOW_RESOURCE_OTA_BASE_URL: ${{ vars.BOOMFLOW_RESOURCE_OTA_BASE_URL }}
+          BOOMFLOW_RESOURCE_OTA_FALLBACK_FEED_URL: ${{ vars.BOOMFLOW_RESOURCE_OTA_FALLBACK_FEED_URL }}
+          BOOMFLOW_TELEMETRY_BASE_URL: ${{ vars.BOOMFLOW_TELEMETRY_BASE_URL }}
+          BOOMFLOW_TAURI_UPDATER_PUBKEY: ${{ vars.BOOMFLOW_TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ("$env:BOOMFLOW_TELEMETRY_BASE_URL".Trim() -eq "" -and "$env:BOOMFLOW_GITHUB_REPO" -ieq "boooomkoko/BoomFlow") {
+            $env:BOOMFLOW_TELEMETRY_BASE_URL = "https://ota.flow.boooom.cn"
+          }
+          npm run build:desktop
+
+      - name: Generate GitHub Releases OTA latest.json
+        working-directory: Frontend
+        shell: pwsh
+        run: |
+          $notes = "${{ inputs.release_notes }}".Trim()
+          $notesFile = "${{ steps.meta.outputs.notes_file }}".Trim()
+          $cliArgs = @(
+            "scripts/generate-github-latest-json.cjs",
+            "--repo", "${{ github.repository }}",
+            "--tag", "${{ steps.meta.outputs.tag }}",
+            "--version", "${{ steps.meta.outputs.version }}"
+          )
+          if ($notes -ne "") {
+            $cliArgs += @("--notes", $notes)
+          } elseif ($notesFile -ne "") {
+            $cliArgs += @("--notes-file", "../$notesFile")
+          } else {
+            $cliArgs += @("--notes", "BoomFlow ${{ steps.meta.outputs.tag }}")
+          }
+          node @cliArgs
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BoomFlow ${{ steps.meta.outputs.tag }}
+          body_path: ${{ steps.meta.outputs.notes_file }}
+          generate_release_notes: true
+          files: |
+            Frontend/src-tauri/target/release/bundle/nsis/*-setup.exe
+            Frontend/src-tauri/target/release/bundle/nsis/*-setup.exe.sig
+            Frontend/src-tauri/target/release/bundle/nsis/latest.json
+            Frontend/src-tauri/target/release/bundle/portable/*-portable.zip
+          fail_on_unmatched_files: false
+
+      - name: Sync GitHub Release body on overwrite
+        if: steps.meta.outputs.notes_file != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --notes-file "${{ steps.meta.outputs.notes_file }}"
+
+      - name: Sync Windows OTA release to primary server
+        timeout-minutes: 40
+        working-directory: Frontend
+        shell: pwsh
+        env:
+          HAS_TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          BOOMFLOW_OTA_SERVER_URL: ${{ vars.BOOMFLOW_OTA_SERVER_URL }}
+          BOOMFLOW_OTA_ADMIN_TOKEN: ${{ secrets.BOOMFLOW_OTA_ADMIN_TOKEN }}
+          DOGECLOUD_ACCESS_KEY: ${{ secrets.DOGECLOUD_ACCESS_KEY }}
+          DOGECLOUD_SECRET_KEY: ${{ secrets.DOGECLOUD_SECRET_KEY }}
+          BOOMFLOW_DOGECLOUD_BUCKET: ${{ vars.BOOMFLOW_DOGECLOUD_BUCKET || 'boomflow-ota-s3' }}
+          BOOMFLOW_OTA_DOWNLOAD_BASE_URL: ${{ vars.BOOMFLOW_OTA_DOWNLOAD_BASE_URL || 'https://cdn.flow.boooom.cn' }}
+          RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
+        run: |
+          if ("$env:HAS_TAURI_SIGNING_KEY" -ne "true" -or "$env:BOOMFLOW_OTA_ADMIN_TOKEN".Trim() -eq "") {
+            Write-Host "[ota-sync] Skipping primary OTA sync: TAURI_SIGNING_PRIVATE_KEY or BOOMFLOW_OTA_ADMIN_TOKEN is not configured."
+            exit 0
+          }
+          $notes = "$env:RELEASE_NOTES_INPUT".Trim()
+          $notesFile = "${{ steps.meta.outputs.notes_file }}".Trim()
+          $targetServer = if ("$env:BOOMFLOW_OTA_SERVER_URL".Trim() -ne "") {
+            "$env:BOOMFLOW_OTA_SERVER_URL".Trim()
+          } else {
+            "https://ota.flow.boooom.cn"
+          }
+          $cliArgs = @(
+            "scripts/publish-tauri-ota.cjs",
+            "--server", $targetServer,
+            "--channel", "stable",
+            "--platform", "windows",
+            "--arch", "x86_64",
+            "--version", "${{ steps.meta.outputs.version }}",
+            "--chunkSize", "262144",
+            "--timeoutMs", "90000"
+          )
+          if ($notes -ne "") {
+            $cliArgs += @("--notes", $notes)
+          } elseif ($notesFile -ne "") {
+            $cliArgs += @("--notes-file", "../$notesFile")
+          } else {
+            $cliArgs += @("--notes", "BoomFlow ${{ steps.meta.outputs.tag }}")
+          }
+          $maxAttempts = 3
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host "[ota-sync] Attempt $attempt/$maxAttempts -> $targetServer"
+            & node @cliArgs
+            if ($LASTEXITCODE -eq 0) {
+              exit 0
+            }
+            if ($attempt -lt $maxAttempts) {
+              Start-Sleep -Seconds ($attempt * 5)
+            }
+          }
+          exit 1

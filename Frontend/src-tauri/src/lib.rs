@@ -1,0 +1,283 @@
+mod ai_recognizer;
+mod bridge;
+mod bridge_events;
+mod capture_hotkey;
+mod commands;
+mod custom_skill;
+mod design_qa;
+mod edif;
+mod env_shortcut;
+mod error;
+mod external_search;
+mod footprint;
+mod footprint_hub;
+mod ibom;
+mod install;
+mod layer_view;
+mod lcsc;
+mod models;
+mod portable;
+mod quick_export;
+mod resource_update;
+mod runtime;
+mod session_scope;
+mod settings;
+mod silk;
+mod system;
+mod telemetry;
+#[cfg(all(test, feature = "ts-export"))]
+mod ts_bindings;
+mod util;
+
+use tauri::Manager;
+
+pub fn run_footprint_worker_relay(addr: &str, token: &str) {
+    lcsc::allegro_builder::run_worker_relay(addr, token);
+}
+
+pub fn run_uninstall_cleanup(install_dir: Option<&str>) {
+    let dir = install_dir
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::Path::new);
+    let _ = install::run_uninstall_cleanup(dir);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let runtime_registry = runtime::RuntimeRegistry::new();
+    runtime_registry.register(runtime::AllegroUiGuardModule);
+    runtime_registry.register(runtime::ResourceUpdateModule);
+    runtime_registry.register(runtime::FootprintHubModule);
+    runtime_registry.register(session_scope::SessionScopeModule);
+    runtime_registry.register(bridge_events::BridgeEventHubModule);
+    runtime_registry.register(capture_hotkey::CaptureHotkeyModule);
+    runtime_registry.register(layer_view::LayerHotkeyModule);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(runtime_registry)
+        .manage(session_scope::SessionScopeManager::new())
+        .manage(bridge_events::BridgeEventHub::new())
+        .manage(resource_update::ResourceUpdateManager::new(env!(
+            "CARGO_PKG_VERSION"
+        )))
+        .manage(silk::SilkEngineState::new())
+        .manage(footprint_hub::FootprintHubState::new())
+        .manage(ibom::IbomState::new())
+        .manage(design_qa::DesignQaState::new())
+        .manage(capture_hotkey::CaptureHotkeyState::new())
+        .manage(layer_view::LayerHotkeyState::new())
+        .setup(|app| {
+            if cfg!(debug_assertions) {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .build(),
+                )?;
+            }
+            let webview_data_dir = portable::webview_data_dir();
+            for window_config in app.config().app.windows.iter() {
+                if app.get_webview_window(&window_config.label).is_none() {
+                    let mut builder =
+                        tauri::WebviewWindowBuilder::from_config(app.handle(), window_config)?;
+                    if let Some(ref data_dir) = webview_data_dir {
+                        builder = builder.data_directory(data_dir.clone());
+                    }
+                    let _ = builder.build()?;
+                }
+            }
+            app.state::<runtime::RuntimeRegistry>()
+                .setup_all(&app.handle());
+            telemetry::report_startup(&app.handle());
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::save_settings,
+            commands::get_cadence_env,
+            commands::switch_cadence_version,
+            commands::auto_detect_allegro,
+            commands::auto_detect_capture,
+            commands::get_system_font_families,
+            commands::get_window_state,
+            commands::set_always_on_top,
+            commands::minimize_window,
+            commands::close_window,
+            commands::set_window_size,
+            commands::set_window_zoom,
+            resource_update::get_resource_update_status,
+            resource_update::check_for_resource_updates,
+            resource_update::download_resource_update,
+            resource_update::apply_resource_update,
+            commands::save_temp_silk_bmp,
+            commands::diagnose,
+            commands::get_bridge_status,
+            commands::set_allegro_bridge_target_port,
+            commands::set_capture_active_design,
+            commands::get_capture_bridge_status,
+            commands::run_install,
+            commands::capture_ping,
+            commands::get_capture_bom_data,
+            commands::annotate_capture_parts,
+            commands::inspect_capture_selected_parts,
+            capture_hotkey::sync_capture_nc_hotkeys,
+            commands::capture_reannotate,
+            commands::create_capture_offpage,
+            commands::inspect_capture_offpage_selection,
+            commands::flip_capture_offpage_direction,
+            commands::realign_capture_offpage_names,
+            commands::audit_capture_offpage,
+            commands::apply_capture_offpage_missing,
+            commands::select_capture_offpage_by_net,
+            commands::get_capture_property_manager_data,
+            commands::locate_capture_part,
+            commands::update_capture_part_properties,
+            commands::delete_capture_part_property,
+            commands::batch_apply_capture_property_edits,
+            silk::silk_get_fonts,
+            silk::silk_get_logos,
+            silk::silk_build_text,
+            silk::silk_load_image_file,
+            silk::silk_load_image_bytes,
+            silk::silk_paste_clipboard_image,
+            silk::silk_select_logo,
+            silk::silk_rebuild_image,
+            silk::silk_render_output,
+            silk::silk_place_vector,
+            silk::silk_undo_last,
+            silk::silk_get_allegro_layers,
+            commands::auto_via,
+            commands::diff_via_keepout_get_context,
+            commands::diff_via_keepout_start_pick,
+            commands::diff_via_keepout_batch,
+            commands::pad_corner_void_get_context,
+            commands::pad_corner_void_start_pick,
+            commands::pad_corner_void_apply_selected,
+            commands::color_preset_get_context,
+            commands::color_preset_apply,
+            commands::color_preset_restore_backup,
+            commands::color_preset_capture_board,
+            commands::color_preset_apply_custom,
+            commands::lib_path_get_all,
+            commands::lib_path_set_var,
+            commands::lib_path_add_to_vars,
+            commands::lib_path_restore_backup,
+            env_shortcut::env_shortcut_load,
+            env_shortcut::env_shortcut_save_entry,
+            env_shortcut::env_shortcut_toggle_entry,
+            env_shortcut::env_shortcut_delete_entry,
+            env_shortcut::env_shortcut_sync_all_live,
+            env_shortcut::env_shortcut_fix_source_telenv,
+            env_shortcut::env_shortcut_apply_template,
+            env_shortcut::env_shortcut_undo,
+            env_shortcut::env_shortcut_read_raw,
+            env_shortcut::env_shortcut_save_raw,
+            commands::quick_grids,
+            commands::quick_export,
+            quick_export::quick_export_get_context,
+            quick_export::quick_export_place_fab_drawing,
+            quick_export::quick_export_clear_fab_drawing,
+            quick_export::quick_export_run,
+            quick_export::quick_export_reveal_path,
+            quick_export::quick_export_read_log,
+            quick_export::quick_export_save_ibom,
+            commands::add_dyn_shape,
+            commands::get_symbol_list,
+            commands::export_symbols,
+            commands::get_installed_packages,
+            commands::install_package,
+            commands::uninstall_package,
+            commands::update_package,
+            commands::create_footprint,
+            commands::create_symbol,
+            commands::search_external,
+            commands::ai_recognize,
+            commands::write_text_file,
+            commands::write_binary_file,
+            commands::lcsc_fetch_component,
+            commands::lcsc_batch_fetch,
+            commands::lcsc_fetch_3d_mesh,
+            commands::lcsc_generate_cadence_lib,
+            commands::lcsc_open_datasheet,
+            commands::lcsc_place_in_capture,
+            commands::lcsc_get_cadence_env,
+            commands::open_local_path,
+            custom_skill::custom_skill_list,
+            custom_skill::custom_skill_import,
+            custom_skill::custom_skill_import_demo,
+            custom_skill::custom_skill_delete,
+            custom_skill::custom_skill_update_meta,
+            custom_skill::custom_skill_read_source,
+            custom_skill::custom_skill_preview_static_form,
+            custom_skill::custom_skill_launch,
+            custom_skill::custom_skill_dispatch_event,
+            custom_skill::custom_skill_close_form,
+            custom_skill::custom_skill_cleanup_session,
+            footprint_hub::footprint_hub_warmup_worker,
+            footprint_hub::footprint_hub_shutdown_worker,
+            footprint_hub::footprint_hub_detect_dirs,
+            footprint_hub::footprint_hub_scan,
+            footprint_hub::footprint_hub_clear_cache,
+            footprint_hub::footprint_hub_cancel_index,
+            footprint_hub::footprint_hub_index_batch,
+            footprint_hub::footprint_hub_get_detail,
+            footprint_hub::footprint_hub_compile_psm,
+            footprint_hub::footprint_hub_batch_normalize,
+            footprint_hub::footprint_hub_edit_dra,
+            footprint_hub::footprint_hub_read_pad,
+            footprint_hub::footprint_hub_save_pad,
+            footprint_hub::footprint_hub_open_in_allegro,
+            footprint_hub::footprint_hub_reveal_in_explorer,
+            footprint_hub::footprint_hub_refresh_in_board,
+            ibom::ibom_get_context,
+            ibom::ibom_scan_dirs,
+            ibom::ibom_export_bridged,
+            ibom::ibom_export_file,
+            ibom::ibom_locate_in_allegro,
+            ibom::ibom_clear_cache,
+            ibom::ibom_reveal_in_explorer,
+            commands::design_qa_get_context,
+            commands::design_qa_run,
+            commands::design_qa_cancel,
+            commands::design_qa_focus_item,
+            commands::design_qa_restore_view,
+            commands::design_qa_toggle_refdes_links,
+            commands::design_qa_clear_overlay,
+            commands::design_qa_fix_dangling,
+            commands::design_qa_load_waivers,
+            commands::design_qa_save_waivers,
+            commands::design_qa_export_report,
+            layer_view::layer_view_get_context,
+            layer_view::layer_view_toggle_layers,
+            layer_view::layer_view_apply_film,
+            layer_view::layer_view_execute_action,
+            layer_view::layer_view_capture_snapshot,
+            layer_view::layer_view_apply_snapshot,
+            layer_view::layer_view_quick_setup_artwork,
+            layer_view::layer_view_sync_hotkeys
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                app_handle
+                    .state::<runtime::RuntimeRegistry>()
+                    .shutdown_all(app_handle);
+            }
+        });
+}

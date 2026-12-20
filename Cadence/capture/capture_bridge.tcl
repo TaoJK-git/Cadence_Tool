@@ -1,0 +1,1394 @@
+# BoomFlow OrCAD Capture Bridge (Modular Core Host)
+# Usage inside OrCAD Capture Tcl console:
+#   source ".../Cadence/capture/capture_bridge.tcl"
+# Feature modules under tools/*.tcl are loaded lazily on demand and auto
+# hot-reloaded whenever their file mtime or size changes.
+
+# Tcl 8.4 compatibility layer for OrCAD Capture 16.6 (which embeds tcl84.dll).
+# On Tcl 8.5+ / 8.6 (SPB 17.2+), native ::lassign and ::dict are used directly
+# with zero overhead because these fallback procs are only defined when absent.
+namespace eval ::BoomFlowCapture {
+    if {[llength [info commands ::lassign]] == 0} {
+        proc ::BoomFlowCapture::lassign {listVal args} {
+            set listLen [llength $listVal]
+            set idx 0
+            foreach varName $args {
+                if {$idx < $listLen} {
+                    uplevel 1 [list set $varName [lindex $listVal $idx]]
+                } else {
+                    uplevel 1 [list set $varName ""]
+                }
+                incr idx
+            }
+            if {$idx < $listLen} {
+                return [lrange $listVal $idx end]
+            }
+            return ""
+        }
+    }
+
+    if {[llength [info commands ::dict]] == 0} {
+        catch {package require dict}
+    }
+
+    if {[llength [info commands ::dict]] == 0} {
+        proc ::BoomFlowCapture::_dictValidate {dictVal} {
+            if {[catch {llength $dictVal} len] != 0 || ($len % 2) != 0} {
+                return -code error "missing value to go with key"
+            }
+        }
+
+        proc ::BoomFlowCapture::_dictSetNested {dictVal keys value} {
+            ::BoomFlowCapture::_dictValidate $dictVal
+            array set _bfMap $dictVal
+            set k [lindex $keys 0]
+            if {[llength $keys] == 1} {
+                set _bfMap($k) $value
+            } else {
+                set subDict {}
+                if {[info exists _bfMap($k)]} {
+                    set subDict $_bfMap($k)
+                }
+                set _bfMap($k) [::BoomFlowCapture::_dictSetNested $subDict [lrange $keys 1 end] $value]
+            }
+            return [array get _bfMap]
+        }
+
+        proc ::BoomFlowCapture::_dictUnsetNested {dictVal keys} {
+            ::BoomFlowCapture::_dictValidate $dictVal
+            array set _bfMap $dictVal
+            set k [lindex $keys 0]
+            if {[llength $keys] == 1} {
+                if {[info exists _bfMap($k)]} {
+                    unset _bfMap($k)
+                }
+            } else {
+                if {[info exists _bfMap($k)]} {
+                    set _bfMap($k) [::BoomFlowCapture::_dictUnsetNested $_bfMap($k) [lrange $keys 1 end]]
+                }
+            }
+            return [array get _bfMap]
+        }
+
+        proc ::BoomFlowCapture::dict {subcmd args} {
+            set argc [llength $args]
+            switch -exact -- $subcmd {
+                "create" {
+                    if {($argc % 2) != 0} {
+                        return -code error "wrong # args: should be \"dict create ?key value ...?\""
+                    }
+                    array set _bfMap $args
+                    return [array get _bfMap]
+                }
+                "get" {
+                    if {$argc < 1} {
+                        return -code error "wrong # args: should be \"dict get dictionary ?key ...?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    if {$argc == 1} {
+                        array set _bfMap $d
+                        return [array get _bfMap]
+                    }
+                    foreach key [lrange $args 1 end] {
+                        ::BoomFlowCapture::_dictValidate $d
+                        array unset _bfMap
+                        array set _bfMap $d
+                        if {![info exists _bfMap($key)]} {
+                            return -code error "key \"$key\" not known in dictionary"
+                        }
+                        set d $_bfMap($key)
+                    }
+                    return $d
+                }
+                "exists" {
+                    if {$argc < 2} {
+                        return -code error "wrong # args: should be \"dict exists dictionary key ?key ...?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    set level 0
+                    foreach key [lrange $args 1 end] {
+                        if {$level > 0} {
+                            if {[catch {llength $d} len] != 0 || ($len % 2) != 0} {
+                                return 0
+                            }
+                        }
+                        array unset _bfMap
+                        array set _bfMap $d
+                        if {![info exists _bfMap($key)]} {
+                            return 0
+                        }
+                        set d $_bfMap($key)
+                        incr level
+                    }
+                    return 1
+                }
+                "set" {
+                    if {$argc < 3} {
+                        return -code error "wrong # args: should be \"dict set varName key ?key ...? value\""
+                    }
+                    set varName [lindex $args 0]
+                    set keys [lrange $args 1 end-1]
+                    set val [lindex $args end]
+                    upvar 1 $varName _bfDictTarget
+                    if {![info exists _bfDictTarget]} {
+                        set _bfDictTarget {}
+                    }
+                    set _bfDictTarget [::BoomFlowCapture::_dictSetNested $_bfDictTarget $keys $val]
+                    return $_bfDictTarget
+                }
+                "unset" {
+                    if {$argc < 2} {
+                        return -code error "wrong # args: should be \"dict unset varName key ?key ...?\""
+                    }
+                    set varName [lindex $args 0]
+                    set keys [lrange $args 1 end]
+                    upvar 1 $varName _bfDictTarget
+                    if {![info exists _bfDictTarget]} {
+                        set _bfDictTarget {}
+                    }
+                    set _bfDictTarget [::BoomFlowCapture::_dictUnsetNested $_bfDictTarget $keys]
+                    return $_bfDictTarget
+                }
+                "size" {
+                    if {$argc != 1} {
+                        return -code error "wrong # args: should be \"dict size dictionary\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    return [array size _bfMap]
+                }
+                "keys" {
+                    if {$argc < 1 || $argc > 2} {
+                        return -code error "wrong # args: should be \"dict keys dictionary ?globPattern?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    if {$argc == 2} {
+                        return [array names _bfMap [lindex $args 1]]
+                    }
+                    return [array names _bfMap]
+                }
+                "values" {
+                    if {$argc < 1 || $argc > 2} {
+                        return -code error "wrong # args: should be \"dict values dictionary ?globPattern?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    set vals {}
+                    set hasPat [expr {$argc == 2}]
+                    set pat [expr {$hasPat ? [lindex $args 1] : "*"}]
+                    foreach k [array names _bfMap] {
+                        if {!$hasPat || [string match $pat $_bfMap($k)]} {
+                            lappend vals $_bfMap($k)
+                        }
+                    }
+                    return $vals
+                }
+                "for" {
+                    if {$argc != 3} {
+                        return -code error "wrong # args: should be \"dict for {keyVar valueVar} dictionary script\""
+                    }
+                    set vars [lindex $args 0]
+                    set d [lindex $args 1]
+                    set body [lindex $args 2]
+                    if {[llength $vars] != 2} {
+                        return -code error "must have exactly two variable names"
+                    }
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    set flat [array get _bfMap]
+                    set kVar [lindex $vars 0]
+                    set vVar [lindex $vars 1]
+                    set code [catch {uplevel 1 [list foreach [list $kVar $vVar] $flat $body]} result]
+                    if {$code == 0} {
+                        return ""
+                    } elseif {$code == 2} {
+                        return -code return $result
+                    } elseif {$code == 1} {
+                        return -code error -errorinfo $::errorInfo -errorcode $::errorCode $result
+                    } else {
+                        return -code $code $result
+                    }
+                }
+                "replace" {
+                    if {$argc < 1 || (($argc - 1) % 2) != 0} {
+                        return -code error "wrong # args: should be \"dict replace dictionary ?key value ...?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    array set _bfMap [lrange $args 1 end]
+                    return [array get _bfMap]
+                }
+                "remove" {
+                    if {$argc < 1} {
+                        return -code error "wrong # args: should be \"dict remove dictionary ?key ...?\""
+                    }
+                    set d [lindex $args 0]
+                    ::BoomFlowCapture::_dictValidate $d
+                    array set _bfMap $d
+                    foreach key [lrange $args 1 end] {
+                        if {[info exists _bfMap($key)]} {
+                            unset _bfMap($key)
+                        }
+                    }
+                    return [array get _bfMap]
+                }
+                "merge" {
+                    array set _bfMap {}
+                    foreach d $args {
+                        ::BoomFlowCapture::_dictValidate $d
+                        array set _bfMap $d
+                    }
+                    return [array get _bfMap]
+                }
+                "append" {
+                    if {$argc < 2} {
+                        return -code error "wrong # args: should be \"dict append varName key ?value ...?\""
+                    }
+                    set varName [lindex $args 0]
+                    set key [lindex $args 1]
+                    upvar 1 $varName _bfDictTarget
+                    if {![info exists _bfDictTarget]} {
+                        set _bfDictTarget {}
+                    }
+                    ::BoomFlowCapture::_dictValidate $_bfDictTarget
+                    array set _bfMap $_bfDictTarget
+                    if {![info exists _bfMap($key)]} {
+                        set _bfMap($key) ""
+                    }
+                    foreach chunk [lrange $args 2 end] {
+                        append _bfMap($key) $chunk
+                    }
+                    set _bfDictTarget [array get _bfMap]
+                    return $_bfDictTarget
+                }
+                "lappend" {
+                    if {$argc < 2} {
+                        return -code error "wrong # args: should be \"dict lappend varName key ?value ...?\""
+                    }
+                    set varName [lindex $args 0]
+                    set key [lindex $args 1]
+                    upvar 1 $varName _bfDictTarget
+                    if {![info exists _bfDictTarget]} {
+                        set _bfDictTarget {}
+                    }
+                    ::BoomFlowCapture::_dictValidate $_bfDictTarget
+                    array set _bfMap $_bfDictTarget
+                    if {![info exists _bfMap($key)]} {
+                        set _bfMap($key) {}
+                    }
+                    foreach item [lrange $args 2 end] {
+                        lappend _bfMap($key) $item
+                    }
+                    set _bfDictTarget [array get _bfMap]
+                    return $_bfDictTarget
+                }
+                "incr" {
+                    if {$argc < 2 || $argc > 3} {
+                        return -code error "wrong # args: should be \"dict incr varName key ?increment?\""
+                    }
+                    set varName [lindex $args 0]
+                    set key [lindex $args 1]
+                    set delta [expr {$argc == 3 ? [lindex $args 2] : 1}]
+                    upvar 1 $varName _bfDictTarget
+                    if {![info exists _bfDictTarget]} {
+                        set _bfDictTarget {}
+                    }
+                    ::BoomFlowCapture::_dictValidate $_bfDictTarget
+                    array set _bfMap $_bfDictTarget
+                    if {![info exists _bfMap($key)]} {
+                        set _bfMap($key) 0
+                    }
+                    incr _bfMap($key) $delta
+                    set _bfDictTarget [array get _bfMap]
+                    return $_bfDictTarget
+                }
+                default {
+                    return -code error "bad option \"$subcmd\": must be append, create, exists, for, get, incr, keys, lappend, merge, remove, replace, set, size, unset, or values"
+                }
+            }
+        }
+    }
+
+    variable bridgePort
+    if {![info exists bridgePort]} { set bridgePort 8330 }
+    variable bridgeServer
+    if {![info exists bridgeServer]} { set bridgeServer "" }
+    variable bridgeMode
+    if {![info exists bridgeMode]} { set bridgeMode "" }
+    variable routerPipe
+    if {![info exists routerPipe]} { set routerPipe "" }
+    variable routerReadyPort
+    if {![info exists routerReadyPort]} { set routerReadyPort 0 }
+    variable routerStartDone
+    if {![info exists routerStartDone]} { set routerStartDone 0 }
+    variable bridgeInstanceId
+    if {![info exists bridgeInstanceId]} { set bridgeInstanceId "" }
+    variable started
+    if {![info exists started]} { set started 0 }
+    variable verbose
+    if {![info exists verbose]} { set verbose 0 }
+    variable partPropsCache
+    if {[info exists partPropsCache] && ![array exists partPropsCache]} { unset partPropsCache }
+    if {![array exists partPropsCache]} { array set partPropsCache {} }
+    variable sharedDboState
+    if {![info exists sharedDboState]} { set sharedDboState "" }
+    variable scriptDir
+    if {![info exists scriptDir]} { set scriptDir "" }
+    variable scriptPath
+    if {![info exists scriptPath]} { set scriptPath "" }
+    variable offpageLibPath
+    if {![info exists offpageLibPath]} { set offpageLibPath "" }
+    variable lastPlacedOffpageObj
+    if {![info exists lastPlacedOffpageObj]} { set lastPlacedOffpageObj "" }
+    set _scriptPath [info script]
+    if {$_scriptPath ne ""} {
+        set scriptPath [file normalize $_scriptPath]
+        # Strip Windows extended-length path prefix (//?/ or \\?\)
+        if {[string match "//?/*" $scriptPath]} {
+            set scriptPath [string range $scriptPath 4 end]
+        } elseif {[string match "\\\\?\\*" $scriptPath]} {
+            set scriptPath [string range $scriptPath 4 end]
+        }
+        set scriptDir [file dirname $scriptPath]
+    }
+    variable coreSignature
+    if {![info exists coreSignature]} { set coreSignature "" }
+    variable designPollTimerId
+    if {![info exists designPollTimerId]} { set designPollTimerId "" }
+    variable lastActiveDesignPath
+    if {![info exists lastActiveDesignPath]} { set lastActiveDesignPath "" }
+    variable hmacKey "boomflow-bridge-hmac-v1-9f3a7c2e8d1b"
+    variable clientAuth
+    if {![info exists clientAuth]} { set clientAuth [dict create] }
+    variable moduleSignatures
+    if {[info exists moduleSignatures] && ![array exists moduleSignatures]} { unset moduleSignatures }
+    if {![array exists moduleSignatures]} { array set moduleSignatures {} }
+    variable moduleMtimes
+    if {[info exists moduleMtimes] && ![array exists moduleMtimes]} { unset moduleMtimes }
+    if {![array exists moduleMtimes]} { array set moduleMtimes {} }
+    variable moduleDeps
+    catch {array unset moduleDeps}
+    array set moduleDeps {
+        dbo_common      {}
+        design_session  {dbo_common}
+        bom             {dbo_common}
+        reannotate      {dbo_common}
+        nc_annotation   {dbo_common}
+        library_place   {dbo_common}
+        offpage_common  {dbo_common}
+        offpage         {dbo_common offpage_common}
+        offpage_audit    {dbo_common offpage_common}
+        debug_selection  {dbo_common offpage_common}
+        property_manager {dbo_common}
+    }
+    variable commandModules
+    catch {array unset commandModules}
+    array set commandModules {
+        getOpenDesigns          {design_session}
+        setActiveDesign         {design_session}
+        debugSelection          {debug_selection}
+        getBomData              {bom}
+        reannotate              {reannotate}
+        inspectSelectedParts    {nc_annotation}
+        annotateSelectedParts   {nc_annotation}
+        createOffpage           {offpage}
+        inspectOffpageSelection {offpage}
+        flipOffpageDirection    {offpage}
+        realignOffpageNames     {offpage}
+        auditOffpage            {offpage_audit}
+        selectOffpageByNet      {offpage_audit}
+        previewOffpage          {offpage_audit}
+        applyOffpage            {offpage_audit}
+        placeFromLibrary        {library_place}
+        getPropertyManagerData  {property_manager}
+        locateCapturePart       {property_manager}
+        updatePartProperties    {property_manager}
+        deletePartProperty      {property_manager}
+        batchApplyPropertyEdits {property_manager}
+    }
+}
+
+proc ::BoomFlowCapture::log {message} {
+    puts "BoomFlow Capture Bridge: $message"
+}
+
+proc ::BoomFlowCapture::debugLog {message} {
+    variable verbose
+    if {!$verbose} {
+        return
+    }
+    ::BoomFlowCapture::log $message
+}
+
+proc ::BoomFlowCapture::jsonEscape {value} {
+    set text [string map [list "\\" "\\\\" "\"" "\\\"" "\n" "\\n" "\r" "\\r" "\t" "\\t"] $value]
+    # Remove any remaining control characters (U+0000 - U+001F) that could break JSON
+    regsub -all {[\x00-\x08\x0b\x0c\x0e-\x1f]} $text "" text
+    return $text
+}
+
+proc ::BoomFlowCapture::hasNonAscii {value} {
+    if {$value eq ""} {
+        return 0
+    }
+    return [regexp {[^\x00-\x7f]} $value]
+}
+
+proc ::BoomFlowCapture::getTempDir {} {
+    set candidate ""
+    if {[info exists ::env(TEMP)] && $::env(TEMP) ne ""} {
+        set candidate $::env(TEMP)
+    } elseif {[info exists ::env(TMP)] && $::env(TMP) ne ""} {
+        set candidate $::env(TMP)
+    } else {
+        set candidate "/tmp"
+    }
+    if {[::BoomFlowCapture::hasNonAscii $candidate]} {
+        set pubDir ""
+        if {[info exists ::env(PUBLIC)] && $::env(PUBLIC) ne "" && ![::BoomFlowCapture::hasNonAscii $::env(PUBLIC)]} {
+            set pubDir $::env(PUBLIC)
+        } else {
+            set pubDir "C:/Users/Public"
+        }
+        set fallback [file join $pubDir "boomflow_temp"]
+        catch {file mkdir $fallback}
+        return $fallback
+    }
+    return $candidate
+}
+
+proc ::BoomFlowCapture::getBridgeDir {} {
+    return [file join [::BoomFlowCapture::getTempDir] "boomflow_capture_bridge"]
+}
+
+proc ::BoomFlowCapture::getRouterBinaryPath {} {
+    variable scriptDir
+
+    if {$scriptDir eq ""} {
+        return ""
+    }
+    set parentCandidate [file join [file dirname $scriptDir] "boomflow_bridge_server.exe"]
+    if {[file exists $parentCandidate]} {
+        return $parentCandidate
+    }
+    set localCandidate [file join $scriptDir "boomflow_bridge_server.exe"]
+    if {[file exists $localCandidate]} {
+        return $localCandidate
+    }
+    return ""
+}
+
+proc ::BoomFlowCapture::getRouterScriptPath {} {
+    variable scriptDir
+
+    if {$scriptDir eq ""} {
+        return ""
+    }
+    return [file join $scriptDir "capture_router_server.js"]
+}
+
+proc ::BoomFlowCapture::nowMillis {} {
+    if {[catch {clock milliseconds} ms] == 0} {
+        return $ms
+    }
+    if {[catch {clock clicks -milliseconds} clicks] == 0} {
+        set mask32 [expr {(wide(65536) * 65536) - 1}]
+        return [expr {wide($clicks) & $mask32}]
+    }
+    return [expr {wide([clock seconds]) * 1000}]
+}
+
+proc ::BoomFlowCapture::getBridgeInstanceId {} {
+    variable bridgeInstanceId
+
+    if {$bridgeInstanceId eq ""} {
+        set stamp [::BoomFlowCapture::nowMillis]
+        set pid "unknown"
+        catch {set pid [pid]}
+        set bridgeInstanceId "capture-$pid-$stamp"
+    }
+    return $bridgeInstanceId
+}
+
+proc ::BoomFlowCapture::buildOkResponse {id resultJson} {
+    return "{\"id\":\"[::BoomFlowCapture::jsonEscape $id]\",\"status\":\"OK\",\"result\":$resultJson}"
+}
+
+proc ::BoomFlowCapture::buildErrorResponse {id code message} {
+    return "{\"id\":\"[::BoomFlowCapture::jsonEscape $id]\",\"error\":\"[::BoomFlowCapture::jsonEscape $code]\",\"message\":\"[::BoomFlowCapture::jsonEscape $message]\"}"
+}
+
+proc ::BoomFlowCapture::jsonString {value} {
+    return "\"[::BoomFlowCapture::jsonEscape $value]\""
+}
+
+proc ::BoomFlowCapture::jsonArray {items} {
+    return [format "\[%s\]" [join $items ","]]
+}
+
+proc ::BoomFlowCapture::jsonObject {pairs} {
+    set chunks {}
+    foreach {key valueJson} $pairs {
+        lappend chunks "\"[::BoomFlowCapture::jsonEscape $key]\":$valueJson"
+    }
+    return [format "{%s}" [join $chunks ","]]
+}
+
+proc ::BoomFlowCapture::jsonGetString {jsonText key {defaultValue ""}} {
+    if {[regexp [format {"%s"[ \t\r\n]*:[ \t\r\n]*"([^"]*)"} $key] $jsonText _ value]} {
+        return [string trim "$value"]
+    }
+    return $defaultValue
+}
+
+proc ::BoomFlowCapture::jsonGetRawString {jsonText key {defaultValue ""}} {
+    if {[regexp [format {"%s"[ \t\r\n]*:[ \t\r\n]*"((?:[^"\\]|\\.)*)"} $key] $jsonText _ rawValue]} {
+        return [string map [list {\\} "\\" {\"} "\"" {\/} "/" {\n} "\n" {\r} "\r" {\t} "\t"] $rawValue]
+    }
+    return $defaultValue
+}
+
+proc ::BoomFlowCapture::jsonGetBoolean {jsonText key {defaultValue 0}} {
+    if {[regexp [format {"%s"[ \t\r\n]*:[ \t\r\n]*(true|false|1|0)} $key] $jsonText _ value]} {
+        set lowered [string tolower [string trim "$value"]]
+        return [expr {$lowered eq "true" || $lowered eq "1"}]
+    }
+    if {[regexp [format {"%s"[ \t\r\n]*:[ \t\r\n]*"(true|false|1|0)"} $key] $jsonText _ value]} {
+        set lowered [string tolower [string trim "$value"]]
+        return [expr {$lowered eq "true" || $lowered eq "1"}]
+    }
+    return $defaultValue
+}
+
+proc ::BoomFlowCapture::jsonHasKey {jsonText key} {
+    return [expr {[regexp [format {"%s"[ \t\r\n]*:} $key] $jsonText] ? 1 : 0}]
+}
+
+proc ::BoomFlowCapture::jsonGetInt {jsonText key {defaultValue 0}} {
+    if {[regexp [format {"%s"[ \t\r\n]*:[ \t\r\n]*"?(-?[0-9]+)"?} $key] $jsonText _ value]} {
+        if {[catch {set parsed [expr {int($value)}]}] == 0} {
+            return $parsed
+        }
+    }
+    return $defaultValue
+}
+
+proc ::BoomFlowCapture::parseRequest {line} {
+    set id ""
+    set command ""
+    set paramsJson "{}"
+
+    if {[regexp {"id"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"} $line _ idMatch]} {
+        set id $idMatch
+    }
+    if {[regexp {"command"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"} $line _ commandMatch]} {
+        set command $commandMatch
+    }
+    set paramsKey "\"params\""
+    set paramsPos [string first $paramsKey $line]
+    if {$paramsPos >= 0} {
+        set colonPos [string first ":" $line [expr {$paramsPos + [string length $paramsKey]}]]
+        if {$colonPos >= 0} {
+            set firstBrace [string first "\173" $line [expr {$colonPos + 1}]]
+            if {$firstBrace >= 0} {
+                set depth 0
+                set inString 0
+                set escaped 0
+                set lastBrace -1
+                for {set idx $firstBrace} {$idx < [string length $line]} {incr idx} {
+                    set ch [string index $line $idx]
+                    if {$escaped} {
+                        set escaped 0
+                        continue
+                    }
+                    if {$ch eq "\\"} {
+                        set escaped 1
+                        continue
+                    }
+                    if {$ch eq "\""} {
+                        set inString [expr {!$inString}]
+                        continue
+                    }
+                    if {$inString} {
+                        continue
+                    }
+                    scan $ch %c chCode
+                    if {$chCode == 123} {
+                        incr depth
+                    } elseif {$chCode == 125} {
+                        incr depth -1
+                        if {$depth == 0} {
+                            set lastBrace $idx
+                            break
+                        }
+                    }
+                }
+                if {$lastBrace >= $firstBrace} {
+                    set paramsJson [string range $line $firstBrace $lastBrace]
+                }
+            }
+        }
+    }
+
+    return [dict create id $id command $command paramsJson $paramsJson]
+}
+
+proc ::BoomFlowCapture::parseRouterRequestLine {line} {
+    set text [string trim $line]
+    set prefix "REQUEST:"
+    if {![string match "${prefix}*" $text]} {
+        return ""
+    }
+
+    set rest [string range $text [string length $prefix] end]
+    set splitAt [string first ":" $rest]
+    if {$splitAt < 0} {
+        return ""
+    }
+
+    set requestId [string range $rest 0 [expr {$splitAt - 1}]]
+    set payloadJson [string range $rest [expr {$splitAt + 1}] end]
+    if {$requestId eq "" || $payloadJson eq ""} {
+        return ""
+    }
+
+    set parsed [::BoomFlowCapture::parseRequest $payloadJson]
+    if {[dict get $parsed id] eq ""} {
+        dict set parsed id $requestId
+    }
+    dict set parsed routerRequestId $requestId
+    return $parsed
+}
+
+proc ::BoomFlowCapture::getFileSignature {filePath} {
+    if {$filePath eq "" || ![file exists $filePath]} {
+        return ""
+    }
+    set mtime 0
+    set size 0
+    catch {set mtime [file mtime $filePath]}
+    catch {set size [file size $filePath]}
+    return "${mtime}:${size}"
+}
+
+proc ::BoomFlowCapture::getToolsDir {} {
+    variable scriptDir
+    if {$scriptDir eq ""} {
+        return ""
+    }
+    return [file join $scriptDir "tools"]
+}
+
+proc ::BoomFlowCapture::getModulePath {moduleName} {
+    set toolsDir [::BoomFlowCapture::getToolsDir]
+    if {$toolsDir eq ""} {
+        return ""
+    }
+    return [file join $toolsDir "${moduleName}.tcl"]
+}
+
+proc ::BoomFlowCapture::invalidateModules {{moduleList ""}} {
+    variable moduleSignatures
+    variable moduleMtimes
+
+    set cleared {}
+    if {[llength $moduleList] == 0} {
+        set cleared [lsort [array names moduleSignatures]]
+        catch {array unset moduleSignatures}
+        catch {array unset moduleMtimes}
+        array set moduleSignatures {}
+        array set moduleMtimes {}
+        return $cleared
+    }
+
+    foreach mod $moduleList {
+        if {[info exists moduleSignatures($mod)]} {
+            unset moduleSignatures($mod)
+            lappend cleared $mod
+        }
+        if {[info exists moduleMtimes($mod)]} {
+            unset moduleMtimes($mod)
+        }
+    }
+    return $cleared
+}
+
+proc ::BoomFlowCapture::_ensureModuleLoadedInternal {moduleName force visitedVar} {
+    variable moduleDeps
+    variable moduleSignatures
+    variable moduleMtimes
+    upvar 1 $visitedVar visited
+
+    if {[lsearch -exact $visited $moduleName] >= 0} {
+        return 0
+    }
+    lappend visited $moduleName
+
+    set reloadedAny 0
+    if {[info exists moduleDeps($moduleName)]} {
+        foreach dep $moduleDeps($moduleName) {
+            if {[::BoomFlowCapture::_ensureModuleLoadedInternal $dep $force visited]} {
+                set reloadedAny 1
+            }
+        }
+    }
+
+    set modPath [::BoomFlowCapture::getModulePath $moduleName]
+    if {$modPath eq "" || ![file exists $modPath]} {
+        return -code error "Capture module not found: $moduleName ($modPath)"
+    }
+
+    set sig [::BoomFlowCapture::getFileSignature $modPath]
+    set mtime 0
+    catch {set mtime [file mtime $modPath]}
+    set alreadyLoaded [info exists moduleSignatures($moduleName)]
+    if {!$force && $alreadyLoaded && $moduleSignatures($moduleName) eq $sig} {
+        return $reloadedAny
+    }
+
+    set rc [catch {uplevel #0 [list source $modPath]} err]
+    if {$rc != 0} {
+        ::BoomFlowCapture::log "failed to load module $moduleName ($modPath): $err"
+        return -code error "Failed to load Capture module '$moduleName': $err"
+    }
+
+    set moduleSignatures($moduleName) $sig
+    set moduleMtimes($moduleName) $mtime
+    if {$alreadyLoaded} {
+        ::BoomFlowCapture::log "hot-reloaded module: $moduleName"
+    } else {
+        ::BoomFlowCapture::debugLog "loaded module: $moduleName"
+    }
+    return 1
+}
+
+proc ::BoomFlowCapture::ensureModuleLoaded {moduleName {force 0}} {
+    set visited {}
+    return [::BoomFlowCapture::_ensureModuleLoadedInternal $moduleName $force visited]
+}
+
+proc ::BoomFlowCapture::ensureModulesLoaded {moduleList {force 0}} {
+    set visited {}
+    set reloadedAny 0
+    foreach moduleName $moduleList {
+        if {[::BoomFlowCapture::_ensureModuleLoadedInternal $moduleName $force visited]} {
+            set reloadedAny 1
+        }
+    }
+    return $reloadedAny
+}
+
+proc ::BoomFlowCapture::ensureCommandModules {command} {
+    variable commandModules
+    if {![info exists commandModules($command)]} {
+        return 0
+    }
+    return [::BoomFlowCapture::ensureModulesLoaded $commandModules($command) 0]
+}
+
+proc ::BoomFlowCapture::maybeHotReloadCore {} {
+    variable scriptPath
+    variable coreSignature
+
+    if {$scriptPath eq "" || ![file exists $scriptPath]} {
+        return 0
+    }
+    set sig [::BoomFlowCapture::getFileSignature $scriptPath]
+    if {$sig eq "" || $sig eq $coreSignature} {
+        return 0
+    }
+
+    set rc [catch {uplevel #0 [list source $scriptPath]} err]
+    if {$rc != 0} {
+        ::BoomFlowCapture::log "core hot-reload failed ($scriptPath): $err"
+        return -code error "Failed to hot-reload Capture core: $err"
+    }
+
+    ::BoomFlowCapture::invalidateModules
+    ::BoomFlowCapture::log "hot-reloaded core: $scriptPath"
+    return 1
+}
+
+proc ::BoomFlowCapture::listModulesJson {} {
+    variable moduleDeps
+    variable moduleSignatures
+    variable moduleMtimes
+    variable scriptPath
+    variable coreSignature
+
+    set items {}
+    foreach mod [lsort [array names moduleDeps]] {
+        set modPath [::BoomFlowCapture::getModulePath $mod]
+        set loaded [info exists moduleSignatures($mod)]
+        set loadedMtime 0
+        if {[info exists moduleMtimes($mod)]} {
+            set loadedMtime $moduleMtimes($mod)
+        }
+        set currentSig [::BoomFlowCapture::getFileSignature $modPath]
+        set stale 0
+        if {$loaded && $currentSig ne "" && $currentSig ne $moduleSignatures($mod)} {
+            set stale 1
+        }
+        lappend items [::BoomFlowCapture::jsonObject [list \
+            "name" [::BoomFlowCapture::jsonString $mod] \
+            "path" [::BoomFlowCapture::jsonString $modPath] \
+            "exists" [expr {[file exists $modPath] ? "true" : "false"}] \
+            "loaded" [expr {$loaded ? "true" : "false"}] \
+            "stale" [expr {$stale ? "true" : "false"}] \
+            "mtime" $loadedMtime \
+        ]]
+    }
+
+    return [::BoomFlowCapture::jsonObject [list \
+        "corePath" [::BoomFlowCapture::jsonString $scriptPath] \
+        "coreSignature" [::BoomFlowCapture::jsonString $coreSignature] \
+        "loadedCount" [llength [array names moduleSignatures]] \
+        "totalCount" [llength [array names moduleDeps]] \
+        "modules" [::BoomFlowCapture::jsonArray $items] \
+    ]]
+}
+
+proc ::BoomFlowCapture::dispatchCommand {id command paramsJson} {
+    if {[info exists ::BoomFlowCapture::commandModules($command)]} {
+        if {[catch {::BoomFlowCapture::ensureCommandModules $command} loadErr]} {
+            return [::BoomFlowCapture::buildErrorResponse $id "MODULE_LOAD_ERROR" $loadErr]
+        }
+    }
+
+    switch -exact -- $command {
+        "debugSelection" {
+            set resultJson [::BoomFlowCapture::debugSelectionJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "realignOffpageNames" {
+            set resultJson [::BoomFlowCapture::realignSelectedOffpageNamesJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "listModules" {
+            set resultJson [::BoomFlowCapture::listModulesJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "reload" {
+            variable scriptPath
+            set restartBridge [::BoomFlowCapture::jsonGetBoolean $paramsJson "restart" 0]
+            set invalidated [::BoomFlowCapture::invalidateModules]
+            set invalidatedItems {}
+            foreach mod $invalidated {
+                lappend invalidatedItems [::BoomFlowCapture::jsonString $mod]
+            }
+            if {$scriptPath ne "" && [file exists $scriptPath]} {
+                if {$restartBridge} {
+                    ::BoomFlowCapture::stopBridge
+                    uplevel #0 [list source $scriptPath]
+                    set mode "restart"
+                } else {
+                    set rc [catch {uplevel #0 [list source $scriptPath]} err]
+                    if {$rc != 0} {
+                        return [::BoomFlowCapture::buildErrorResponse $id "RELOAD_FAILED" $err]
+                    }
+                    set mode "hot"
+                }
+                set resultJson [::BoomFlowCapture::jsonObject [list \
+                    "reloaded" "true" \
+                    "mode" [::BoomFlowCapture::jsonString $mode] \
+                    "path" [::BoomFlowCapture::jsonString $scriptPath] \
+                    "invalidatedModules" [::BoomFlowCapture::jsonArray $invalidatedItems] \
+                ]]
+                return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+            }
+            return [::BoomFlowCapture::buildErrorResponse $id "RELOAD_FAILED" "Script path not found: $scriptPath"]
+        }
+        "ping" {
+            set currentPort 0
+            if {[info exists ::BoomFlowCapture::bridgePort]} {
+                set currentPort $::BoomFlowCapture::bridgePort
+            }
+            set loadedCount [llength [array names ::BoomFlowCapture::moduleSignatures]]
+            return [::BoomFlowCapture::buildOkResponse $id "{\"pong\":true,\"bridge\":\"boomflow-capture-bridge\",\"port\":$currentPort,\"modular\":true,\"loadedModules\":$loadedCount}"]
+        }
+        "getBomData" {
+            set resultJson [::BoomFlowCapture::getBomDataResultJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "reannotate" {
+            set resultJson [::BoomFlowCapture::reannotateRefdes $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "annotateSelectedParts" {
+            set resultJson [::BoomFlowCapture::annotateSelectedPartsJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "inspectSelectedParts" {
+            set resultJson [::BoomFlowCapture::inspectSelectedPartsJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "previewOffpage" {
+            set resultJson [::BoomFlowCapture::previewOffpageConnectors $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "applyOffpage" {
+            set resultJson [::BoomFlowCapture::applyOffpageConnectors $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "createOffpage" {
+            if {[catch {set resultJson [::BoomFlowCapture::createOffpageConnectors $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "CREATE_OFFPAGE_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "inspectOffpageSelection" {
+            set resultJson [::BoomFlowCapture::inspectOffpageSelectionJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "flipOffpageDirection" {
+            if {[catch {set resultJson [::BoomFlowCapture::flipOffpageDirectionJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "FLIP_OFFPAGE_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "auditOffpage" {
+            if {[catch {set resultJson [::BoomFlowCapture::auditOffpageJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "AUDIT_OFFPAGE_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "selectOffpageByNet" {
+            set resultJson [::BoomFlowCapture::selectOffpageByNetJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "testPlaceWire" {
+            set x1 [::BoomFlowCapture::jsonGetString $paramsJson x1 6.30]
+            set y1 [::BoomFlowCapture::jsonGetString $paramsJson y1 2.10]
+            set x2 [::BoomFlowCapture::jsonGetString $paramsJson x2 6.90]
+            set y2 [::BoomFlowCapture::jsonGetString $paramsJson y2 2.10]
+            ::BoomFlowCapture::log "testPlaceWire: ($x1,$y1)->($x2,$y2)"
+            if {[catch {PlaceWire $x1 $y1 $x2 $y2} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "PLACE_WIRE_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id "{\"placed\":true}"]
+        }
+        "placeFromLibrary" {
+            set resultJson [::BoomFlowCapture::placeFromLibrary $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "getOpenDesigns" {
+            set resultJson [::BoomFlowCapture::getOpenDesignsJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "setActiveDesign" {
+            set resultJson [::BoomFlowCapture::setActiveDesignJson $paramsJson]
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "getPropertyManagerData" {
+            if {[catch {set resultJson [::BoomFlowCapture::getPropertyManagerDataJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "PROPERTY_MANAGER_READ_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "locateCapturePart" {
+            if {[catch {set resultJson [::BoomFlowCapture::locateCapturePartJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "LOCATE_PART_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "updatePartProperties" {
+            if {[catch {set resultJson [::BoomFlowCapture::updatePartPropertiesJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "UPDATE_PART_PROPERTY_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "deletePartProperty" {
+            if {[catch {set resultJson [::BoomFlowCapture::deletePartPropertyJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "DELETE_PART_PROPERTY_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        "batchApplyPropertyEdits" {
+            if {[catch {set resultJson [::BoomFlowCapture::batchApplyPropertyEditsJson $paramsJson]} err]} {
+                return [::BoomFlowCapture::buildErrorResponse $id "BATCH_APPLY_PROPERTY_EDITS_ERROR" $err]
+            }
+            return [::BoomFlowCapture::buildOkResponse $id $resultJson]
+        }
+        default {
+            return [::BoomFlowCapture::buildErrorResponse $id "UNKNOWN_COMMAND" "Unknown command: $command"]
+        }
+    }
+}
+
+proc ::BoomFlowCapture::generateChallenge {} {
+    set hex ""
+    for {set i 0} {$i < 32} {incr i} {
+        append hex [format "%02x" [expr {int(rand() * 256)}]]
+    }
+    return $hex
+}
+
+proc ::BoomFlowCapture::computeHmac {challenge} {
+    variable hmacKey
+    # Use the sha2 package if available, otherwise fall back to simple verification
+    if {[catch {package require sha256}] == 0} {
+        return [::sha2::hmac -hex -key $hmacKey $challenge]
+    }
+    # Fallback: try Tcllib sha256 with alternate namespace
+    if {[llength [info commands ::sha2::hmac]] > 0} {
+        return [::sha2::hmac -hex -key $hmacKey $challenge]
+    }
+    # Last resort: skip HMAC verification (accept any hmac field)
+    return ""
+}
+
+proc ::BoomFlowCapture::handleClient {sock} {
+    variable clientAuth
+
+    if {[eof $sock]} {
+        catch {dict unset clientAuth $sock}
+        catch {close $sock}
+        return
+    }
+
+    set readLen [gets $sock line]
+    if {$readLen < 0} {
+        return
+    }
+
+    set line [string trim $line]
+    if {$line eq ""} {
+        return
+    }
+
+    # Check authentication state
+    set authenticated 0
+    set challenge ""
+    if {[info exists clientAuth] && [dict exists $clientAuth $sock]} {
+        set authInfo [dict get $clientAuth $sock]
+        set authenticated [dict get $authInfo authenticated]
+        set challenge [dict get $authInfo challenge]
+    }
+
+    if {!$authenticated} {
+        # First message from client should contain hmac field
+        set clientHmac ""
+        if {[regexp {"hmac"[ \t]*:[ \t]*"([^"]+)"} $line _ hmacMatch]} {
+            set clientHmac $hmacMatch
+        }
+
+        set expectedHmac [::BoomFlowCapture::computeHmac $challenge]
+        # Verify HMAC (if server can compute it; empty expectedHmac = skip check)
+        if {$expectedHmac ne "" && $clientHmac ne $expectedHmac} {
+            set response [::BoomFlowCapture::buildErrorResponse "auth" "AUTH_FAILED" "HMAC verification failed."]
+            set response [string map [list "\n" "" "\r" ""] $response]
+            catch {puts $sock $response; flush $sock}
+            catch {dict unset clientAuth $sock}
+            catch {close $sock}
+            return
+        }
+
+        # Mark as authenticated
+        dict set clientAuth $sock [dict create authenticated 1 challenge $challenge]
+    }
+
+    # Process the actual command
+    set request [::BoomFlowCapture::parseRequest $line]
+    set id [dict get $request id]
+    set command [dict get $request command]
+    set paramsJson [dict get $request paramsJson]
+
+    if {$id eq ""} {
+        set response [::BoomFlowCapture::buildErrorResponse "unknown" "INVALID_REQUEST" "Missing request id"]
+    } elseif {$command eq ""} {
+        set response [::BoomFlowCapture::buildErrorResponse $id "INVALID_REQUEST" "Missing command"]
+    } else {
+        set rc [catch {
+            if {$command ne "reload"} {
+                ::BoomFlowCapture::maybeHotReloadCore
+            }
+            set response [::BoomFlowCapture::dispatchCommand $id $command $paramsJson]
+        } err]
+        if {$rc != 0} {
+            set response [::BoomFlowCapture::buildErrorResponse $id "CAPTURE_COMMAND_ERROR" $err]
+        }
+    }
+
+    # Sanitize: ensure response has no embedded newlines (would break line-delimited protocol)
+    set response [string map [list "\n" "" "\r" ""] $response]
+    ::BoomFlowCapture::debugLog "Response length: [string length $response] chars for command=$command"
+    catch {puts $sock $response; flush $sock}
+}
+
+proc ::BoomFlowCapture::handleRouterReadable {} {
+    variable routerPipe
+
+    if {$routerPipe eq ""} {
+        return
+    }
+
+    if {[eof $routerPipe]} {
+        ::BoomFlowCapture::log "router pipe closed"
+        ::BoomFlowCapture::stopBridge
+        return
+    }
+
+    set readLen [gets $routerPipe line]
+    if {$readLen < 0} {
+        return
+    }
+
+    set request [::BoomFlowCapture::parseRouterRequestLine $line]
+    if {$request eq ""} {
+        ::BoomFlowCapture::debugLog "router ignored line: $line"
+        return
+    }
+
+    set routerRequestId [dict get $request routerRequestId]
+    set id [dict get $request id]
+    set command [dict get $request command]
+    set paramsJson [dict get $request paramsJson]
+
+    if {$id eq ""} {
+        set response [::BoomFlowCapture::buildErrorResponse "unknown" "INVALID_REQUEST" "Missing request id"]
+    } elseif {$command eq ""} {
+        set response [::BoomFlowCapture::buildErrorResponse $id "INVALID_REQUEST" "Missing command"]
+    } else {
+        set rc [catch {
+            if {$command ne "reload"} {
+                ::BoomFlowCapture::maybeHotReloadCore
+            }
+            set response [::BoomFlowCapture::dispatchCommand $id $command $paramsJson]
+        } err]
+        if {$rc != 0} {
+            set response [::BoomFlowCapture::buildErrorResponse $id "CAPTURE_COMMAND_ERROR" $err]
+        }
+    }
+
+    set response [string map [list "\n" "" "\r" ""] $response]
+    catch {puts $routerPipe "RESPONSE:$routerRequestId:$response"; flush $routerPipe}
+}
+
+proc ::BoomFlowCapture::acceptClient {sock addr port} {
+    variable clientAuth
+
+    fconfigure $sock -buffering line -translation lf -encoding utf-8
+
+    # Generate and send challenge for HMAC authentication
+    set challenge [::BoomFlowCapture::generateChallenge]
+    if {![info exists clientAuth]} {
+        set clientAuth [dict create]
+    }
+    dict set clientAuth $sock [dict create authenticated 0 challenge $challenge]
+
+    set challengeJson [format "{\"challenge\":\"%s\"}" [::BoomFlowCapture::jsonEscape $challenge]]
+    catch {puts $sock $challengeJson; flush $sock}
+
+    fileevent $sock readable [list ::BoomFlowCapture::handleClient $sock]
+}
+
+proc ::BoomFlowCapture::emitEvent {topic payloadJson} {
+    variable routerPipe
+
+    if {$routerPipe eq "" || $topic eq ""} {
+        return 0
+    }
+    set safeTopic [string trim $topic]
+    if {$safeTopic eq ""} {
+        return 0
+    }
+    set sanitized [string map [list "\n" " " "\r" " "] $payloadJson]
+    if {[string trim $sanitized] eq ""} {
+        set sanitized "{}"
+    }
+    set rc [catch {puts $routerPipe "EVENT:${safeTopic}:${sanitized}"; flush $routerPipe}]
+    return [expr {$rc == 0 ? 1 : 0}]
+}
+
+proc ::BoomFlowCapture::cancelDesignWatcher {} {
+    variable designPollTimerId
+    if {$designPollTimerId ne ""} {
+        catch {after cancel $designPollTimerId}
+        set designPollTimerId ""
+    }
+}
+
+proc ::BoomFlowCapture::pollActiveDesignChange {} {
+    variable started
+    variable bridgeMode
+    variable routerPipe
+    variable designPollTimerId
+    variable lastActiveDesignPath
+
+    set designPollTimerId ""
+    if {!$started || $bridgeMode ne "router" || $routerPipe eq ""} {
+        return
+    }
+
+    catch {
+        set activePath ""
+        set activeName ""
+        if {[info exists ::DboSession_s_pDboSession]} {
+            set sessionObj $::DboSession_s_pDboSession
+            if {$sessionObj ne "" && $sessionObj ne "NULL" && [llength [info procs ::BoomFlowCapture::getActiveDesignObject]] > 0} {
+                set status [::BoomFlowCapture::newDboState]
+                set activeObj [::BoomFlowCapture::getActiveDesignObject $sessionObj $status]
+                if {![::BoomFlowCapture::isNullLike $activeObj]} {
+                    if {[llength [info procs ::BoomFlowCapture::tryGetObjectPath]] > 0} {
+                        set activePath [::BoomFlowCapture::tryGetObjectPath $activeObj]
+                    }
+                    if {[llength [info procs ::BoomFlowCapture::tryGetObjectName]] > 0} {
+                        set activeName [::BoomFlowCapture::tryGetObjectName $activeObj]
+                    }
+                }
+            }
+        }
+        if {$activePath ne "" && ![string equal -nocase $activePath $lastActiveDesignPath]} {
+            set lastActiveDesignPath $activePath
+            if {$activeName eq ""} {
+                set activeName [file tail $activePath]
+            }
+            set payload "{\"name\":[::BoomFlowCapture::jsonString $activeName],\"path\":[::BoomFlowCapture::jsonString $activePath]}"
+            ::BoomFlowCapture::emitEvent "capture.design.changed" $payload
+        }
+    }
+
+    set designPollTimerId [after 2500 ::BoomFlowCapture::pollActiveDesignChange]
+}
+
+proc ::BoomFlowCapture::scheduleDesignWatcher {} {
+    variable designPollTimerId
+    ::BoomFlowCapture::cancelDesignWatcher
+    set designPollTimerId [after 2500 ::BoomFlowCapture::pollActiveDesignChange]
+}
+
+proc ::BoomFlowCapture::stopBridge {} {
+    variable bridgeServer
+    variable routerPipe
+    variable routerReadyPort
+    variable routerStartDone
+    variable bridgeMode
+    variable started
+    variable lastActiveDesignPath
+
+    ::BoomFlowCapture::cancelDesignWatcher
+    set lastActiveDesignPath ""
+
+    if {$bridgeServer ne ""} {
+        catch {close $bridgeServer}
+        set bridgeServer ""
+    }
+    if {$routerPipe ne ""} {
+        catch {fileevent $routerPipe readable ""}
+        catch {close $routerPipe}
+        set routerPipe ""
+    }
+    set routerReadyPort 0
+    set routerStartDone 0
+    set bridgeMode ""
+    set started 0
+    ::BoomFlowCapture::log "stopped"
+}
+
+proc ::BoomFlowCapture::startBridge {{port 8330}} {
+    variable bridgePort
+    variable bridgeServer
+    variable bridgeMode
+    variable routerPipe
+    variable routerReadyPort
+    variable routerStartDone
+    variable started
+
+    if {$started} {
+        ::BoomFlowCapture::log "already running on port $bridgePort"
+        return $bridgePort
+    }
+
+    set bridgePort $port
+    set routerBin [::BoomFlowCapture::getRouterBinaryPath]
+    set routerScript [::BoomFlowCapture::getRouterScriptPath]
+    set routerCmd ""
+    if {$routerBin ne "" && [file exists $routerBin]} {
+        set instanceId [::BoomFlowCapture::getBridgeInstanceId]
+        set routerCmd [list | $routerBin --mode capture --port $bridgePort --instance-id $instanceId]
+    } elseif {$routerScript ne "" && [file exists $routerScript]} {
+        set instanceId [::BoomFlowCapture::getBridgeInstanceId]
+        set routerCmd [list | node $routerScript --port $bridgePort --instance-id $instanceId]
+    }
+    if {$routerCmd ne ""} {
+        set routerRc [catch {open $routerCmd r+} pipeOrError]
+        if {$routerRc == 0} {
+            set routerPipe $pipeOrError
+            fconfigure $routerPipe -buffering line -translation lf -encoding utf-8 -blocking 0
+            set startMs [::BoomFlowCapture::nowMillis]
+            set startupError ""
+            set waitIter 0
+            while {$waitIter < 60} {
+                incr waitIter
+                set elapsedMs [expr {[::BoomFlowCapture::nowMillis] - $startMs}]
+                if {$elapsedMs >= 2500} {
+                    break
+                }
+                if {[eof $routerPipe]} {
+                    set startupError "router process exited"
+                    break
+                }
+                set readLen [gets $routerPipe line]
+                if {$readLen >= 0} {
+                    set line [string trim $line]
+                    if {[regexp {^READY:([0-9]+)$} $line _ readyPort]} {
+                        set routerReadyPort $readyPort
+                        set routerStartDone 1
+                        break
+                    }
+                    ::BoomFlowCapture::debugLog "router startup: $line"
+                }
+                catch {update}
+                after 50
+            }
+
+            if {$routerStartDone} {
+                fileevent $routerPipe readable [list ::BoomFlowCapture::handleRouterReadable]
+                set bridgeMode "router"
+                set started 1
+                ::BoomFlowCapture::scheduleDesignWatcher
+                ::BoomFlowCapture::log "started router on port $routerReadyPort"
+                return $routerReadyPort
+            }
+
+            catch {close $routerPipe}
+            set routerPipe ""
+            ::BoomFlowCapture::log "router start failed: [expr {$startupError ne "" ? $startupError : "timeout waiting for READY"}]"
+        } else {
+            ::BoomFlowCapture::log "router start failed: $pipeOrError"
+        }
+    } else {
+        ::BoomFlowCapture::log "router script not found; using legacy Tcl socket"
+    }
+
+    set rc [catch {socket -server ::BoomFlowCapture::acceptClient $bridgePort} serverOrError]
+    if {$rc != 0} {
+        return -code error "failed to listen on port $bridgePort: $serverOrError"
+    }
+    set bridgeServer $serverOrError
+    set bridgeMode "legacy"
+    set started 1
+
+    ::BoomFlowCapture::log "started legacy socket on port $bridgePort"
+    return $bridgePort
+}
+
+# Record core file signature for automatic hot-reload detection.
+if {$::BoomFlowCapture::scriptPath ne "" && [file exists $::BoomFlowCapture::scriptPath]} {
+    set ::BoomFlowCapture::coreSignature [::BoomFlowCapture::getFileSignature $::BoomFlowCapture::scriptPath]
+}
+
+# Auto-start on source unless suppressed (e.g. unit tests) or already running (e.g. hot-reload).
+if {(![info exists ::BOOMFLOW_CAPTURE_NO_AUTOSTART] || !$::BOOMFLOW_CAPTURE_NO_AUTOSTART) && (![info exists ::BoomFlowCapture::started] || !$::BoomFlowCapture::started)} {
+    set rc [catch {::BoomFlowCapture::startBridge 8330} err]
+    if {$rc != 0} {
+        ::BoomFlowCapture::log "start failed: $err"
+    }
+}
