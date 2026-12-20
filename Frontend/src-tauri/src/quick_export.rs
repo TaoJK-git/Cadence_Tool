@@ -464,7 +464,7 @@ pub struct QuickExportRunPayload {
     #[serde(default = "default_gerber_format")]
     #[cfg_attr(
         feature = "ts-export",
-        ts(type = "\"auto\" | \"mm_4_4\" | \"inch_2_5\" | \"legacy_5_5\"")
+        ts(type = "\"auto\" | \"mm_4_4\" | \"inch_2_5\" | \"inch_3_5\" | \"legacy_5_5\"")
     )]
     pub gerber_format: String,
     #[serde(default = "default_true")]
@@ -1635,6 +1635,44 @@ fn run_pipeline(
                     let _ = fs::remove_file(&comp_json_path);
                 }
 
+                let place_txt = smt_dir.join(format!("{pcbname}_place.txt"));
+                if place_txt.is_file() {
+                    match fs::read_to_string(&place_txt) {
+                        Ok(raw) => {
+                            let place_csv = smt_dir.join(format!("{pcbname}_place.csv"));
+                            let csv = convert_allegro_place_txt_to_csv(&raw);
+                            match fs::write(&place_csv, csv.as_bytes()) {
+                                Ok(_) => {
+                                    if !csv_note.is_empty() {
+                                        csv_note.push_str("; ");
+                                    }
+                                    csv_note.push_str("place CSV ready");
+                                }
+                                Err(e) => {
+                                    warns += 1;
+                                    tracker.push_diag(
+                                        "smt",
+                                        "warning",
+                                        "smt",
+                                        format!("Placement CSV generation warning: {e}"),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warns += 1;
+                            tracker.push_diag(
+                                "smt",
+                                "warning",
+                                "smt",
+                                format!("Failed to read placement text: {e}"),
+                                None,
+                            );
+                        }
+                    }
+                }
+
                 let status = step_status_from_counts(warns, errs);
                 tracker.finish_step(
                     "smt",
@@ -2274,6 +2312,7 @@ pub fn resolve_gerber_format(format_id: &str, design_units: &str) -> (&'static s
             }
         }
         "inch_2_5" => ("INCHES", 2, 5),
+        "inch_3_5" => ("INCHES", 3, 5),
         "mm_4_4" => ("MILLIMETERS", 4, 4),
         "legacy_5_5" => {
             if is_imperial {
@@ -2786,6 +2825,75 @@ fn convert_placement_report_to_csv(raw: &str) -> String {
             y * unit_to_mm,
             tokens[3],
             layer
+        ));
+    }
+    out
+}
+
+fn convert_allegro_place_txt_to_csv(raw: &str) -> String {
+    let mut units = String::new();
+    let mut rows: Vec<[String; 6]> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key_up = key.trim().to_ascii_uppercase();
+            if key_up == "UUNITS" {
+                units = value.trim().to_string();
+                continue;
+            }
+            if key_up == "VERSION" {
+                continue;
+            }
+        }
+        if !trimmed.contains('!') {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split('!').map(str::trim).collect();
+        if fields.len() < 4 || fields[0].is_empty() {
+            continue;
+        }
+        let mirror = fields.get(4).copied().unwrap_or("");
+        let footprint = if fields.len() > 5 {
+            fields[5..].join("!")
+        } else {
+            String::new()
+        };
+        rows.push([
+            fields[0].to_string(),
+            fields[1].to_string(),
+            fields[2].to_string(),
+            fields[3].to_string(),
+            mirror.to_string(),
+            footprint,
+        ]);
+    }
+    let unit_label = {
+        let up = units.to_ascii_uppercase();
+        if up.contains("MIL") {
+            "mil".to_string()
+        } else if up.contains("INCH") {
+            "inch".to_string()
+        } else if up.contains("MM") || up.contains("MILLI") {
+            "mm".to_string()
+        } else if units.is_empty() {
+            "raw".to_string()
+        } else {
+            units
+        }
+    };
+    let mut out = format!("RefDes,X({unit_label}),Y({unit_label}),Rotation,Mirror,Footprint\n");
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_escape_field(&r[0]),
+            csv_escape_field(&r[1]),
+            csv_escape_field(&r[2]),
+            csv_escape_field(&r[3]),
+            csv_escape_field(&r[4]),
+            csv_escape_field(&r[5])
         ));
     }
     out
@@ -3796,6 +3904,18 @@ mod tests {
         assert!(csv.contains("D17,SOD 323,-47.738,44.739,0,BOTTOM\n"));
     }
 
+    #[test]
+    fn test_convert_allegro_place_txt_to_csv() {
+        let raw = "VERSION = 2.0\nUUNITS = MILS\nC1!100.000!200.000!0!!C0603\nD17!-1879.440!1761.360!0!m!SOD 323\n";
+        let csv = convert_allegro_place_txt_to_csv(raw);
+        assert_eq!(
+            csv,
+            "RefDes,X(mil),Y(mil),Rotation,Mirror,Footprint\n\
+             C1,100.000,200.000,0,,C0603\n\
+             D17,-1879.440,1761.360,0,m,SOD 323\n"
+        );
+    }
+
     fn sample_4layer_copper() -> Vec<QuickExportCopperLayer> {
         vec![
             QuickExportCopperLayer {
@@ -4173,6 +4293,8 @@ SUMMARY:
         assert_eq!(resolve_gerber_format("auto", "mm"), ("MILLIMETERS", 4, 4));
         assert_eq!(resolve_gerber_format("mm_4_4", "mils"), ("MILLIMETERS", 4, 4));
         assert_eq!(resolve_gerber_format("inch_2_5", "mm"), ("INCHES", 2, 5));
+        assert_eq!(resolve_gerber_format("inch_3_5", "mm"), ("INCHES", 3, 5));
+        assert_eq!(resolve_gerber_format("inch_3_5", "mils"), ("INCHES", 3, 5));
         assert_eq!(resolve_gerber_format("legacy_5_5", "mils"), ("INCHES", 5, 5));
         assert_eq!(resolve_gerber_format("legacy_5_5", "mm"), ("MILLIMETERS", 5, 5));
     }

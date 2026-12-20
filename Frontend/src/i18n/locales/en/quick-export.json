@@ -95,7 +95,7 @@
     "asm": "Assembly Artwork",
     "asmDesc": "Export ADT / ADB assembly Gerber films",
     "smt": "SMT Package",
-    "smtDesc": "Paste + JLCPCB/Standard CPL & BOM CSV",
+    "smtDesc": "Paste + JLCPCB/Standard CPL & BOM CSV + place.txt to CSV",
     "placement": "Placement Report CSV",
     "placementDesc": "Run Cadence Placement Report and export component coordinates as CSV (mm)",
     "pdf": "Dual-Side PDF",
@@ -205,6 +205,7 @@
       "autoResolvedMm": "Auto-match (Metric board → Metric 4:4 lossless)",
       "mm_4_4": "Metric 4:4 (mm · RS-274X + Excellon Metric)",
       "inch_2_5": "Imperial 2:5 (inch · Industry Standard 0.01mil)",
+      "inch_3_5": "Standard 3:5 (Imperial · Gerber/Excellon 3.5 format)",
       "legacy_5_5": "Legacy 5:5 (Match board units)"
     },
     "lineWidth": "Undefined Line Width (mil)",

@@ -978,7 +978,9 @@ export function ExportConfigPanel({
                     ? "4:4 mm"
                     : config.gerberFormat === "inch_2_5"
                       ? "2:5 in"
-                      : "5:5"}
+                      : config.gerberFormat === "inch_3_5"
+                        ? "3:5 in"
+                        : "5:5"}
               </Badge>
               <IconPlaceholder
                 lucide={engineeringOpen ? "ChevronUp" : "ChevronDown"}
@@ -1080,6 +1082,7 @@ export function ExportConfigPanel({
                       </SelectItem>
                       <SelectItem value="mm_4_4">{t("engineering.formats.mm_4_4")}</SelectItem>
                       <SelectItem value="inch_2_5">{t("engineering.formats.inch_2_5")}</SelectItem>
+                      <SelectItem value="inch_3_5">{t("engineering.formats.inch_3_5")}</SelectItem>
                       <SelectItem value="legacy_5_5">{t("engineering.formats.legacy_5_5")}</SelectItem>
                     </SelectGroup>
                   </SelectContent>
