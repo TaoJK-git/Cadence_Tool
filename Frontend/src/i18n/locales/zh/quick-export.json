@@ -79,7 +79,7 @@
     },
     "telink": {
       "label": "Telink专用",
-      "desc": "Gerber + 钻孔 + 双面装配 PDF + Placement CSV"
+      "desc": "原生 .art/.drl 命名 + 标准 3:5 + 双面装配 PDF + Placement CSV"
     }
   },
   "exportSteps": {

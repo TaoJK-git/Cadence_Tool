@@ -79,7 +79,7 @@
     },
     "telink": {
       "label": "Telink Dedicated",
-      "desc": "Gerber + drill + dual-side PDF + Placement CSV"
+      "desc": "Native .art/.drl names + standard 3:5 + dual-side PDF + Placement CSV"
     }
   },
   "exportSteps": {

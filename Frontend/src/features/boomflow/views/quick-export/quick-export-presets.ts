@@ -285,8 +285,8 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         ipc: false
       },
       includeIbom: false,
-      fabPreset: "jlcpcb",
-      gerberFormat: "auto",
+      fabPreset: "allegro_raw",
+      gerberFormat: "inch_3_5",
       includeRefDesInSilk: true,
       includeViaSoldermask: true,
       pdfMode: "both",
@@ -295,7 +295,7 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
       createGerberZip: true,
       createFullArchiveZip: false,
       generateReadme: true,
-      keepRawArtFiles: false
+      keepRawArtFiles: true
     }
   }
 ];
