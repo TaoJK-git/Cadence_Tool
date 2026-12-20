@@ -93,7 +93,7 @@
     "smt": "SMT 贴片包",
     "smtDesc": "钢网 + 嘉立创/通用标准 CPL & BOM CSV",
     "pdf": "双面装配 PDF",
-    "pdfDesc": "支持正面/背面/双面高清焊盘填充 PDF",
+    "pdfDesc": "黑白高清装配 PDF，含丝印、焊盘、板框与板框层丝印",
     "dxf": "结构 DXF",
     "dxfDesc": "顶/底层板框、挖槽、通孔/腰型槽轮廓",
     "ipc": "IPC-356 网表",

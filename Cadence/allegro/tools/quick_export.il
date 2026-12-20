@@ -1792,6 +1792,29 @@ let((oClass ncLayers msc)
 )
 )
 
+/* Build black-and-white assembly PDF film layers: silk + pads + board outline + board-level silk. */
+procedure( boomflow_QTE_BuildMonoAsmFilmLayers(outlineClass side)
+let((oClass upSide layers)
+	oClass = boomflow_QTE_ResolveOutlineClass(outlineClass)
+	upSide = upperCase(if(stringp(side) then side else "TOP"))
+	layers = list(strcat("BOARD GEOMETRY/" oClass) strcat("PIN/" upSide))
+	if(upSide == "TOP" then
+		layers = append(layers list(
+			"PACKAGE GEOMETRY/SILKSCREEN_TOP"
+			"REF DES/SILKSCREEN_TOP"
+			"BOARD GEOMETRY/SILKSCREEN_TOP"
+		))
+	else
+		layers = append(layers list(
+			"PACKAGE GEOMETRY/SILKSCREEN_BOTTOM"
+			"REF DES/SILKSCREEN_BOTTOM"
+			"BOARD GEOMETRY/SILKSCREEN_BOTTOM"
+		))
+	)
+	boomflow_QTE_FilterExistingLayers(layers)
+)
+)
+
 /* Step: Write RS-274X art_param.txt and configure Gerber films. */
 procedure( boomflow_QTE_Step_SetGerber(outlineClass lineWidthMil filmMode includeRefDesInSilk includeViaSoldermask assemblySource includeOutlineInAllFilms includeBoardPaste vectorBasedPad gerberUnits intPlaces decPlaces)
 prog((dsn workDir artParamPath oClass lwMil fMode incRefSilk incViaSm asmSrc incOutAll incBPaste vecPad gUnits iPl dPl
@@ -2606,9 +2629,9 @@ prog((outNorm workDir designPath logDir members targetFilm ef outBase outPdf ok 
 )
 )
 
-/* Step: Export Dual-Side (Top & Bottom) PDF assembly drawings. */
-procedure( boomflow_QTE_Step_ExportPdf(pdfDir pcbname pdfMode)
-prog((pdfNorm workDir designPath logDir mode adtFilm adbFilm allFilm jobs outFiles okAll job film outBase outPdf)
+/* Step: Export Dual-Side (Top & Bottom) PDF assembly drawings (black & white). */
+procedure( boomflow_QTE_Step_ExportPdf(pdfDir pcbname pdfMode outlineClass)
+prog((pdfNorm workDir designPath logDir mode oClass curAcc uw monoTopFilm monoBotFilm topLayers botLayers hasTop hasBot allFilm jobs outFiles okAll job film outBase outPdf)
 	unless(axlDBGetDesign()
 		return(boomflow_QTE_JsonErr("No design is open."))
 	)
@@ -2621,30 +2644,46 @@ prog((pdfNorm workDir designPath logDir mode adtFilm adbFilm allFilm jobs outFil
 	designPath = boomflow_QTE_DesignPath()
 	logDir = strcat(workDir "/LogFile")
 	mode = lowerCase(if(stringp(pdfMode) && pdfMode != "" then pdfMode else "both"))
-	adtFilm = boomflow_QTE_FilmBySuffix("ADT")
-	adbFilm = boomflow_QTE_FilmBySuffix("ADB")
+	oClass = boomflow_QTE_ResolveOutlineClass(outlineClass)
+
+	; Dedicated mono films: silkscreen + filled pads + board outline + board-level silk.
+	; Keeping them separate from ADT/ADB leaves the Gerber assembly films untouched.
+	curAcc = boomflow_QTE_ToInt(car(errset(axlGetParam("paramDesign")->accuracy nil)) 2)
+	uw = fix(boomflow_QTE_ToFloat(axlMKSConvert(6.0 "mil") 6.0) * expt(10 curAcc))
+	monoTopFilm = "BF_MONO_ASM_TOP"
+	monoBotFilm = "BF_MONO_ASM_BOT"
+	topLayers = boomflow_QTE_BuildMonoAsmFilmLayers(oClass "TOP")
+	botLayers = boomflow_QTE_BuildMonoAsmFilmLayers(oClass "BOTTOM")
+	hasTop = length(topLayers) > 0
+	hasBot = length(botLayers) > 0
+	when(hasTop
+		axlfcreate(monoTopFilm list(0 0 0 uw 0 1 0 0 0 0 0 0 0) topLayers)
+	)
+	when(hasBot
+		axlfcreate(monoBotFilm list(0 0 0 uw 0 1 0 0 0 0 0 0 0) botLayers)
+	)
 	allFilm = boomflow_QTE_FilmBySuffix("ALL")
 
 	jobs = '()
 	cond(
 		(mode == "top"
-			when(adtFilm jobs = append1(jobs list(adtFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
+			when(hasTop jobs = append1(jobs list(monoTopFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
 		)
 		(mode == "bottom"
-			when(adbFilm jobs = append1(jobs list(adbFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
+			when(hasBot jobs = append1(jobs list(monoBotFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
 		)
 		(mode == "all_films"
-			when(adtFilm jobs = append1(jobs list(adtFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
-			when(adbFilm jobs = append1(jobs list(adbFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
+			when(hasTop jobs = append1(jobs list(monoTopFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
+			when(hasBot jobs = append1(jobs list(monoBotFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
 			when(allFilm jobs = append1(jobs list(allFilm strcat(pdfNorm "/" pcbname "_ALL"))))
 		)
 		(t
-			when(adtFilm jobs = append1(jobs list(adtFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
-			when(adbFilm jobs = append1(jobs list(adbFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
+			when(hasTop jobs = append1(jobs list(monoTopFilm strcat(pdfNorm "/" pcbname "_ASM_TOP"))))
+			when(hasBot jobs = append1(jobs list(monoBotFilm strcat(pdfNorm "/" pcbname "_ASM_BOTTOM"))))
 		)
 	)
 	when(length(jobs) == 0
-		return(boomflow_QTE_JsonErr("Required assembly films (ADT/ADB) not found for PDF export."))
+		return(boomflow_QTE_JsonErr("No silk/pad/outline layers available for mono assembly PDF export."))
 	)
 
 	errset(axlShell("set noconfirm") nil)
@@ -2655,7 +2694,8 @@ prog((pdfNorm workDir designPath logDir mode adtFilm adbFilm allFilm jobs outFil
 		outBase = cadr(job)
 		outPdf = strcat(outBase ".pdf")
 		when(isFile(outPdf) errset(deleteFile(outPdf) nil))
-		if(boomflow_QTE_RunBatchWithTempDb("pdf_out" sprintf(nil "pdf_out %%s -o \"%s\" -f %s -r -p" outBase film) "pdf_out.log") then
+		; -B = black & white (Allegro pdf_out); -p = filled pads; -r = board/symbol outlines.
+		if(boomflow_QTE_RunBatchWithTempDb("pdf_out" sprintf(nil "pdf_out %%s -o \"%s\" -f %s -r -p -B" outBase film) "pdf_out.log") then
 			outFiles = append1(outFiles outPdf)
 		else
 			okAll = nil
@@ -4896,7 +4936,7 @@ let((artpath asmpath smtpath dxfpath pdfpath)
 		boomflow_QTE_Step_ExportSmt(smtpath pcbname)
 	)
 	when(doPdf
-		boomflow_QTE_Step_ExportPdf(pdfpath pcbname "both")
+		boomflow_QTE_Step_ExportPdf(pdfpath pcbname "both" outlineClass)
 	)
 	when(doDxf
 		boomflow_QTE_Step_ExportDxf(dxfpath pcbname outlineClass t nil)

@@ -93,7 +93,7 @@
     "smt": "SMT Package",
     "smtDesc": "Paste + JLCPCB/Standard CPL & BOM CSV",
     "pdf": "Dual-Side PDF",
-    "pdfDesc": "Filled-pad Top & Bottom assembly PDFs",
+    "pdfDesc": "Black & white assembly PDFs with silkscreen, pads, outline and board silk",
     "dxf": "Mechanical DXF",
     "dxfDesc": "Top/Bottom outline, cutouts & slot/hole geometry",
     "ipc": "IPC-356 Netlist",

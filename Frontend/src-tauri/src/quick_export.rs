@@ -1660,6 +1660,7 @@ fn run_pipeline(
                 Value::String(to_forward_slash(&pdf_dir)),
                 Value::String(pcbname.clone()),
                 Value::String(payload.pdf_mode.clone()),
+                Value::String(outline_class.to_string()),
             ],
             180_000,
         ) {
