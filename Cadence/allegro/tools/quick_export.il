@@ -1804,6 +1804,7 @@ let((upSide layers)
 			strcat("PACKAGE GEOMETRY/SILKSCREEN_" upSide)
 			strcat("PIN/" upSide)
 			strcat("COMPONENT/SILKSCREEN_" upSide)
+			strcat("COMPONENT VALUE/SILKSCREEN_" upSide)
 		))
 	else
 		layers = append(layers list(
@@ -2681,8 +2682,8 @@ prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind l
 		outBase = cadr(job)
 		outPdf = strcat(outBase ".pdf")
 		when(isFile(outPdf) errset(deleteFile(outPdf) nil))
-		; -B = black & white (Allegro pdf_out); -p = filled pads; -r = board/symbol outlines.
-		if(boomflow_QTE_RunBatchWithTempDb("pdf_out" sprintf(nil "pdf_out %%s -o \"%s\" -f %s -r -p -B" outBase film) "pdf_out.log") then
+		; -B = black & white; -p = filled pads. No -r: it would inject assembly symbol outlines.
+		if(boomflow_QTE_RunBatchWithTempDb("pdf_out" sprintf(nil "pdf_out %%s -o \"%s\" -f %s -p -B" outBase film) "pdf_out.log") then
 			outFiles = append1(outFiles outPdf)
 		else
 			okAll = nil
