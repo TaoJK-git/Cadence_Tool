@@ -2487,11 +2487,14 @@ let((dsn scale port comps firstItem cnt sym xy ctr cx cy ox oy rot side valStr f
 )
 )
 
-/* Step: Export SMT paste Gerbers, placement text, BOM reports, and structured JSON. */
+/* Step: Export SMT paste Gerbers, placement text, BOM reports, and structured JSON.
+   Also creates placement.csv and fills it with the native "Placed Component Report"
+   (Tools > Reports > Placed Component > Write Report > Generate = "report -v pcp"). */
 procedure( boomflow_QTE_Step_ExportSmt(smtDir pcbname @optional (gerberUnits "MILLIMETERS") (intPlaces 4) (decPlaces 4))
 prog((smtNorm workDir designPath designDir logDir gUnits iPl dPl
       pasteTop pasteBot pastePats pasteCmd pasteOk plctxtOk bomHtmlOk bomCsvOk
-      plctxtDummy placeFile htmlFile csvFile compJsonPath compCnt)
+      plctxtDummy placeFile htmlFile csvFile compJsonPath compCnt
+      placementCsv placementOk plcPort)
 	unless(axlDBGetDesign()
 		return(boomflow_QTE_JsonErr("No design is open."))
 	)
@@ -2499,6 +2502,11 @@ prog((smtNorm workDir designPath designDir logDir gUnits iPl dPl
 	smtNorm = boomflow_QTE_StripTrailingSlash(smtDir)
 	boomflow_QTE_EnsureDir(smtNorm)
 	boomflow_QTE_CleanDirFiles(smtNorm)
+
+	; 1) Pre-create an empty placement.csv in the SMT package directory.
+	placementCsv = strcat(smtNorm "/placement.csv")
+	plcPort = car(errset(outfile(placementCsv) nil))
+	when(plcPort close(plcPort))
 
 	workDir = boomflow_QTE_StripTrailingSlash(boomflow_QTE_WorkDir())
 	designPath = boomflow_QTE_DesignPath()
@@ -2553,6 +2561,12 @@ prog((smtNorm workDir designPath designDir logDir gUnits iPl dPl
 	bomHtmlOk = boomflow_QTE_RunBatchWithTempDb("report" sprintf(nil "report -v cbm -H %%s \"%s\"" htmlFile) "report.log")
 	bomCsvOk = boomflow_QTE_RunBatchWithTempDb("report" sprintf(nil "report -v cbm %%s \"%s\"" csvFile) "report.log")
 
+	; 2) Equivalent of Tools > Reports > Placed Component Report, Output File =
+	;    placement.csv, "Write Report" checked, then "Generate Reports".
+	;    Cadence batchhelp/report.txt: "pcp = Placed Component"; view definition
+	;    share/pcb/text/views/pcp_rep.txt. Runs on the in-memory TempDb snapshot.
+	placementOk = boomflow_QTE_RunBatchWithTempDb("report" sprintf(nil "report -v pcp %%s \"%s\"" placementCsv) "report_pcp.log")
+
 	errset(axlShell("unset noconfirm") nil)
 
 	; Direct structured component JSON dump for Rust JLCPCB/Standard CPL & BOM CSV generation
@@ -2566,6 +2580,8 @@ prog((smtNorm workDir designPath designDir logDir gUnits iPl dPl
 		"\"plctxtOk\":" boomflow_QTE_JsonBool(plctxtOk) ","
 		"\"bomHtmlOk\":" boomflow_QTE_JsonBool(bomHtmlOk) ","
 		"\"bomCsvOk\":" boomflow_QTE_JsonBool(bomCsvOk) ","
+		"\"placementOk\":" boomflow_QTE_JsonBool(placementOk) ","
+		"\"placementFile\":" boomflow_QTE_JsonStr(placementCsv) ","
 		"\"componentsJsonPath\":" boomflow_QTE_JsonStr(compJsonPath) ","
 		"\"componentCount\":" boomflow_QTE_JsonInt(compCnt) ","
 		"\"logDir\":" boomflow_QTE_JsonStr(logDir)
@@ -2698,39 +2714,6 @@ prog((pdfNorm workDir designPath logDir curAcc uw specs spec pdfName side kind m
 		"\"ok\":" boomflow_QTE_JsonBool(okAll && length(outFiles) == 4) ","
 		"\"exportedCount\":" boomflow_QTE_JsonInt(length(outFiles)) ","
 		"\"files\":" boomflow_QTE_JsonStrList(outFiles) ","
-		"\"logDir\":" boomflow_QTE_JsonStr(logDir)
-		"}"
-	))
-)
-)
-
-/* Step: Export native Allegro Placement Report text (plctxt) for CSV conversion. */
-procedure( boomflow_QTE_Step_ExportPlacementReport(outDir pcbname)
-prog((norm rawPath logDir fSize ok cmd)
-	unless(axlDBGetDesign()
-		return(boomflow_QTE_JsonErr("No design is open."))
-	)
-	norm = boomflow_QTE_StripTrailingSlash(outDir)
-	boomflow_QTE_EnsureDir(norm)
-	rawPath = strcat(norm "/" pcbname "_place_txt.txt")
-	when(isFile(rawPath) errset(deleteFile(rawPath) nil))
-	logDir = strcat(boomflow_QTE_StripTrailingSlash(boomflow_QTE_WorkDir()) "/LogFile")
-	boomflow_QTE_EnsureDir(logDir)
-
-	errset(axlShell("set noconfirm") nil)
-	cmd = sprintf(nil "plctxt out setwindow form.plctxt FORM plctxt body_center YES FORM plctxt browse fillin %L" rawPath)
-	axlShell(cmd)
-	axlShell("FORM plctxt execute")
-	axlShell("FORM plctxt cancel")
-	errset(axlShell("unset noconfirm") nil)
-
-	fSize = if(isFile(rawPath) then fileLength(rawPath) else 0)
-	ok = fSize > 0
-	return(strcat(
-		"{"
-		"\"ok\":" boomflow_QTE_JsonBool(ok) ","
-		"\"file\":" boomflow_QTE_JsonStr(rawPath) ","
-		"\"sizeBytes\":" boomflow_QTE_JsonInt(fSize) ","
 		"\"logDir\":" boomflow_QTE_JsonStr(logDir)
 		"}"
 	))

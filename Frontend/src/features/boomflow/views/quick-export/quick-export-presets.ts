@@ -96,7 +96,6 @@ export const DEFAULT_QUICK_EXPORT_CONFIG: QuickExportUiConfig = {
     gerber: true,
     asm: true,
     smt: true,
-    placement: false,
     pdf: true,
     dxf: false,
     ipc: false
@@ -148,7 +147,6 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         gerber: true,
         asm: true,
         smt: true,
-        placement: false,
         pdf: true,
         dxf: true,
         ipc: true
@@ -179,7 +177,6 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         gerber: true,
         asm: false,
         smt: false,
-        placement: false,
         pdf: false,
         dxf: false,
         ipc: false
@@ -205,7 +202,6 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         gerber: true,
         asm: true,
         smt: true,
-        placement: false,
         pdf: true,
         dxf: false,
         ipc: false
@@ -234,7 +230,6 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         gerber: true,
         asm: false,
         smt: false,
-        placement: false,
         pdf: false,
         dxf: false,
         ipc: false
@@ -260,7 +255,6 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         gerber: true,
         asm: false,
         smt: false,
-        placement: false,
         pdf: false,
         dxf: false,
         ipc: false
@@ -285,8 +279,7 @@ export const SCENE_PRESETS: ScenePresetDefinition[] = [
         setGerber: true,
         gerber: true,
         asm: false,
-        smt: false,
-        placement: true,
+        smt: true,
         pdf: true,
         dxf: false,
         ipc: false

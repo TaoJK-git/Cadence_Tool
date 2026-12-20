@@ -283,8 +283,6 @@ pub struct QuickExportSteps {
     pub asm: bool,
     #[serde(default = "default_true")]
     pub smt: bool,
-    #[serde(default)]
-    pub placement: bool,
     #[serde(default = "default_true")]
     pub pdf: bool,
     #[serde(default)]
@@ -301,7 +299,6 @@ impl Default for QuickExportSteps {
             gerber: true,
             asm: true,
             smt: true,
-            placement: false,
             pdf: true,
             dxf: false,
             ipc: false,
@@ -1224,9 +1221,6 @@ fn run_pipeline(
     if steps.smt {
         planned_keys.push("smt");
     }
-    if steps.placement {
-        planned_keys.push("placement");
-    }
     if steps.pdf {
         planned_keys.push("pdf");
     }
@@ -1268,7 +1262,6 @@ fn run_pipeline(
     let mut full_archive_zip_path: Option<String> = None;
     let mut readme_path: Option<String> = None;
     let mut fab_drawing_pdf_path: Option<String> = None;
-    let mut placement_csv_path: Option<String> = None;
 
     // 1. Optional Backup .brd before any modification
     if payload.backup_before_export {
@@ -1601,7 +1594,7 @@ fn run_pipeline(
             Ok(val) => {
                 let log_dir = val.get("logDir").and_then(Value::as_str).unwrap_or("");
                 let mut log_diags = Vec::new();
-                for lf in ["photoplot.log", "plctxt.log", "report.log"] {
+                for lf in ["photoplot.log", "plctxt.log", "report.log", "report_pcp.log"] {
                     log_diags.extend(parse_allegro_log_file(log_dir, lf));
                 }
                 let mut warns = log_diags.iter().filter(|d| d.severity == "warning").count();
@@ -1635,42 +1628,29 @@ fn run_pipeline(
                     let _ = fs::remove_file(&comp_json_path);
                 }
 
-                let place_txt = smt_dir.join(format!("{pcbname}_place.txt"));
-                if place_txt.is_file() {
-                    match fs::read_to_string(&place_txt) {
-                        Ok(raw) => {
-                            let place_csv = smt_dir.join(format!("{pcbname}_place.csv"));
-                            let csv = convert_allegro_place_txt_to_csv(&raw);
-                            match fs::write(&place_csv, csv.as_bytes()) {
-                                Ok(_) => {
-                                    if !csv_note.is_empty() {
-                                        csv_note.push_str("; ");
-                                    }
-                                    csv_note.push_str("place CSV ready");
-                                }
-                                Err(e) => {
-                                    warns += 1;
-                                    tracker.push_diag(
-                                        "smt",
-                                        "warning",
-                                        "smt",
-                                        format!("Placement CSV generation warning: {e}"),
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warns += 1;
-                            tracker.push_diag(
-                                "smt",
-                                "warning",
-                                "smt",
-                                format!("Failed to read placement text: {e}"),
-                                None,
-                            );
-                        }
+                // Native "Placed Component Report" -> placement.csv, created and filled by the SKILL step.
+                let placement_csv = val
+                    .get("placementFile")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| smt_dir.join("placement.csv"));
+                let placement_ok = val.get("placementOk").and_then(Value::as_bool).unwrap_or(false);
+                let placement_size = fs::metadata(&placement_csv).map(|m| m.len()).unwrap_or(0);
+                if placement_ok && placement_size > 0 {
+                    if !csv_note.is_empty() {
+                        csv_note.push_str("; ");
                     }
+                    csv_note.push_str("placement.csv ready");
+                } else {
+                    warns += 1;
+                    tracker.push_diag(
+                        "smt",
+                        "warning",
+                        "smt",
+                        "Placed Component Report warning: placement.csv not generated (check report_pcp.log)"
+                            .to_string(),
+                        None,
+                    );
                 }
 
                 let status = step_status_from_counts(warns, errs);
@@ -1690,59 +1670,6 @@ fn run_pipeline(
             Err(err) => {
                 tracker.push_diag("smt", "warning", "smt", err.message.clone(), None);
                 tracker.finish_step("smt", st, "warning", err.message, 1, 0);
-            }
-        }
-    }
-
-    // 8b. Native Cadence Placement Report -> CSV (mm)
-    if steps.placement {
-        let st = tracker.start_step("placement", "Exporting Cadence Placement Report CSV...");
-        match call_skill_json(
-            app,
-            "boomflow_QTE_Step_ExportPlacementReport",
-            vec![
-                Value::String(to_forward_slash(&output_root)),
-                Value::String(pcbname.clone()),
-            ],
-            120_000,
-        ) {
-            Ok(val) => {
-                let raw_file = val.get("file").and_then(Value::as_str).unwrap_or("");
-                match fs::read_to_string(raw_file) {
-                    Ok(raw_text) => {
-                        let csv_text = convert_placement_report_to_csv(&raw_text);
-                        let csv_path = output_root.join(format!("{pcbname}_PLACEMENT.csv"));
-                        match fs::write(&csv_path, csv_text.as_bytes()) {
-                            Ok(_) => {
-                                let rows = csv_text.lines().count().saturating_sub(1);
-                                let _ = fs::remove_file(raw_file);
-                                placement_csv_path = Some(csv_path.to_string_lossy().into_owned());
-                                tracker.finish_step(
-                                    "placement",
-                                    st,
-                                    if rows > 0 { "done" } else { "warning" },
-                                    format!("{rows} placement row(s) -> {pcbname}_PLACEMENT.csv"),
-                                    if rows > 0 { 0 } else { 1 },
-                                    0,
-                                );
-                            }
-                            Err(e) => {
-                                let msg = format!("Failed to write placement CSV: {e}");
-                                tracker.push_diag("placement", "warning", "placement", msg.clone(), None);
-                                tracker.finish_step("placement", st, "warning", msg, 1, 0);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("Failed to read placement report: {e}");
-                        tracker.push_diag("placement", "warning", "placement", msg.clone(), None);
-                        tracker.finish_step("placement", st, "warning", msg, 1, 0);
-                    }
-                }
-            }
-            Err(err) => {
-                tracker.push_diag("placement", "warning", "placement", err.message.clone(), None);
-                tracker.finish_step("placement", st, "warning", err.message, 1, 0);
             }
         }
     }
@@ -2022,12 +1949,6 @@ fn run_pipeline(
             }
         }
 
-        if let (Some(zip_path), Some(csv_path)) = (full_archive_zip_path.as_deref(), placement_csv_path.as_deref()) {
-            if let (Ok(data), Some(name)) = (fs::read(csv_path), Path::new(csv_path).file_name().and_then(|s| s.to_str())) {
-                let _ = append_file_to_zip(Path::new(zip_path), &format!("PLACEMENT/{name}"), &data);
-            }
-        }
-
         let mut summary_parts = Vec::new();
         if !mapped_table.is_empty() {
             summary_parts.push(format!("{} CAM files", mapped_table.len()));
@@ -2066,7 +1987,6 @@ fn run_pipeline(
         full_archive_zip_path.as_deref(),
         readme_path.as_deref(),
         fab_drawing_pdf_path.as_deref(),
-        placement_csv_path.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -2768,136 +2688,6 @@ fn parse_allegro_log_file(log_dir: &str, file_name: &str) -> Vec<QuickExportDiag
 // =============================================================================
 // SMT Standardized CPL & BOM CSV Generators (JLCPCB / HQPCB / Generic)
 // =============================================================================
-
-fn csv_escape_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
-}
-
-fn convert_placement_report_to_csv(raw: &str) -> String {
-    let mut unit_to_mm = 1.0_f64;
-    let mut out = String::from("RefDes,Footprint,MidX(mm),MidY(mm),Rotation,Layer\n");
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("UUNITS") {
-                let unit = value.trim().to_ascii_uppercase();
-                unit_to_mm = if unit.contains("MIL") {
-                    0.0254
-                } else if unit.contains("INCH") {
-                    25.4
-                } else {
-                    1.0
-                };
-            }
-            continue;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() < 5 {
-            continue;
-        }
-        let Ok(x) = tokens[1].parse::<f64>() else {
-            continue;
-        };
-        let Ok(y) = tokens[2].parse::<f64>() else {
-            continue;
-        };
-        let (mirrored, footprint_start) = match tokens[4] {
-            "m" | "M" => (true, 5usize),
-            _ => (false, 4usize),
-        };
-        if tokens.len() <= footprint_start {
-            continue;
-        }
-        let footprint = tokens[footprint_start..].join(" ");
-        let layer = if mirrored { "BOTTOM" } else { "TOP" };
-        out.push_str(&format!(
-            "{},{},{:.3},{:.3},{},{}\n",
-            csv_escape_field(tokens[0]),
-            csv_escape_field(&footprint),
-            x * unit_to_mm,
-            y * unit_to_mm,
-            tokens[3],
-            layer
-        ));
-    }
-    out
-}
-
-fn convert_allegro_place_txt_to_csv(raw: &str) -> String {
-    let mut units = String::new();
-    let mut rows: Vec<[String; 6]> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key_up = key.trim().to_ascii_uppercase();
-            if key_up == "UUNITS" {
-                units = value.trim().to_string();
-                continue;
-            }
-            if key_up == "VERSION" {
-                continue;
-            }
-        }
-        if !trimmed.contains('!') {
-            continue;
-        }
-        let fields: Vec<&str> = trimmed.split('!').map(str::trim).collect();
-        if fields.len() < 4 || fields[0].is_empty() {
-            continue;
-        }
-        let mirror = fields.get(4).copied().unwrap_or("");
-        let footprint = if fields.len() > 5 {
-            fields[5..].join("!")
-        } else {
-            String::new()
-        };
-        rows.push([
-            fields[0].to_string(),
-            fields[1].to_string(),
-            fields[2].to_string(),
-            fields[3].to_string(),
-            mirror.to_string(),
-            footprint,
-        ]);
-    }
-    let unit_label = {
-        let up = units.to_ascii_uppercase();
-        if up.contains("MIL") {
-            "mil".to_string()
-        } else if up.contains("INCH") {
-            "inch".to_string()
-        } else if up.contains("MM") || up.contains("MILLI") {
-            "mm".to_string()
-        } else if units.is_empty() {
-            "raw".to_string()
-        } else {
-            units
-        }
-    };
-    let mut out = format!("RefDes,X({unit_label}),Y({unit_label}),Rotation,Mirror,Footprint\n");
-    for r in rows {
-        out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
-            csv_escape_field(&r[0]),
-            csv_escape_field(&r[1]),
-            csv_escape_field(&r[2]),
-            csv_escape_field(&r[3]),
-            csv_escape_field(&r[4]),
-            csv_escape_field(&r[5])
-        ));
-    }
-    out
-}
 
 fn generate_smt_csv_files(
     json_path: &Path,
@@ -3894,27 +3684,6 @@ fn format_utc_timestamp_pretty() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_convert_placement_report_to_csv() {
-        let raw = "VERSION = 2.0\nUUNITS = MILS\nC1 100.000 200.000 0 C0603\nD17 -1879.440 1761.360 0 m SOD 323\n";
-        let csv = convert_placement_report_to_csv(raw);
-        assert!(csv.starts_with("RefDes,Footprint,MidX(mm),MidY(mm),Rotation,Layer\n"));
-        assert!(csv.contains("C1,C0603,2.540,5.080,0,TOP\n"));
-        assert!(csv.contains("D17,SOD 323,-47.738,44.739,0,BOTTOM\n"));
-    }
-
-    #[test]
-    fn test_convert_allegro_place_txt_to_csv() {
-        let raw = "VERSION = 2.0\nUUNITS = MILS\nC1!100.000!200.000!0!!C0603\nD17!-1879.440!1761.360!0!m!SOD 323\n";
-        let csv = convert_allegro_place_txt_to_csv(raw);
-        assert_eq!(
-            csv,
-            "RefDes,X(mil),Y(mil),Rotation,Mirror,Footprint\n\
-             C1,100.000,200.000,0,,C0603\n\
-             D17,-1879.440,1761.360,0,m,SOD 323\n"
-        );
-    }
 
     fn sample_4layer_copper() -> Vec<QuickExportCopperLayer> {
         vec![
