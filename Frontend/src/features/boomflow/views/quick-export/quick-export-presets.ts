@@ -376,6 +376,7 @@ export function buildRunPayload(
     smtExcludeDnp: config.smtExcludeDnp,
     smtUnit: config.smtUnit,
     fabPreset: config.fabPreset,
+    activePreset: config.activePreset,
     keepRawArtFiles: config.keepRawArtFiles,
     createGerberZip: config.createGerberZip,
     createFullArchiveZip: config.createFullArchiveZip,

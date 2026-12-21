@@ -496,6 +496,10 @@ pub struct QuickExportRunPayload {
     #[serde(default = "default_fab_preset")]
     #[cfg_attr(feature = "ts-export", ts(type = "\"jlcpcb\" | \"hqpcb\" | \"protel\" | \"allegro_raw\""))]
     pub fab_preset: String,
+    /// Scene preset id ("telink" | "allegro_native" | "jlcpcb_pcb" | "jlcpcb_smt"
+    /// | "hqpcb" | "protel_std" | "custom"). Drives the Telink delivery folder step.
+    #[serde(default)]
+    pub active_preset: String,
     #[serde(default)]
     pub keep_raw_art_files: bool,
     #[serde(default = "default_true")]
@@ -1235,6 +1239,9 @@ fn run_pipeline(
     }
     if needs_post {
         planned_keys.push("postProcess");
+    }
+    if payload.active_preset == "telink" {
+        planned_keys.push("telinkBundle");
     }
     planned_keys.push("verify");
 
@@ -2010,6 +2017,99 @@ fn run_pipeline(
         verify_warns,
         verify_errs,
     );
+
+    // Telink dedicated delivery folder: Telink/{01-SCH,02-PCB,03-Gerber,04-BOM,05-SMT,06-ORIGIN}
+    if payload.active_preset == "telink" {
+        let st = tracker.start_step("telinkBundle", "Assembling Telink delivery folder...");
+        let mut tb_warns: usize = 0;
+        let telink_root = output_root.join("Telink");
+        let dir_02_pcb = telink_root.join("02-PCB");
+        let dir_03_gerber = telink_root.join("03-Gerber");
+        let dir_05_smt = telink_root.join("05-SMT");
+        let dir_06_origin = telink_root.join("06-ORIGIN");
+        let _ = fs::create_dir_all(telink_root.join("01-SCH"));
+        let _ = fs::create_dir_all(&dir_02_pcb);
+        let _ = fs::create_dir_all(&dir_03_gerber);
+        let _ = fs::create_dir_all(telink_root.join("04-BOM"));
+        let _ = fs::create_dir_all(&dir_05_smt);
+        let _ = fs::create_dir_all(&dir_06_origin);
+
+        // 02-PCB: copy current .brd source file.
+        let src_brd = PathBuf::from(&context.design_path);
+        if src_brd.is_file() {
+            if let Some(fname) = src_brd.file_name() {
+                if let Err(e) = fs::copy(&src_brd, dir_02_pcb.join(fname)) {
+                    tb_warns += 1;
+                    tracker.push_diag(
+                        "telinkBundle",
+                        "warning",
+                        "telinkBundle",
+                        format!("Failed to copy PCB source: {e}"),
+                        None,
+                    );
+                }
+            }
+        } else {
+            tb_warns += 1;
+            tracker.push_diag(
+                "telinkBundle",
+                "warning",
+                "telinkBundle",
+                "PCB source .brd not found".to_string(),
+                None,
+            );
+        }
+
+        // 03-Gerber: copy CAM contents except README_Fabrication*.
+        if cam_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&cam_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str
+                        .to_ascii_lowercase()
+                        .starts_with("readme_fabrication")
+                    {
+                        continue;
+                    }
+                    let _ = fs::copy(entry.path(), dir_03_gerber.join(&name));
+                }
+            }
+        }
+
+        // 05-SMT: copy PDF folder contents (the four silkscreen PDFs).
+        if pdf_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&pdf_dir) {
+                for entry in entries.flatten() {
+                    let _ = fs::copy(entry.path(), dir_05_smt.join(entry.file_name()));
+                }
+            }
+        }
+
+        // 06-ORIGIN: copy placement.csv from the SMT folder.
+        let placement_csv = smt_dir.join("placement.csv");
+        if placement_csv.is_file() {
+            let _ = fs::copy(&placement_csv, dir_06_origin.join("placement.csv"));
+        } else {
+            tb_warns += 1;
+            tracker.push_diag(
+                "telinkBundle",
+                "warning",
+                "telinkBundle",
+                "placement.csv not found in SMT folder".to_string(),
+                None,
+            );
+        }
+
+        tracker.finish_step(
+            "telinkBundle",
+            st,
+            if tb_warns > 0 { "warning" } else { "done" },
+            "Telink delivery folder assembled".to_string(),
+            tb_warns,
+            0,
+        );
+    }
 
     let warning_count = tracker.diagnostics.iter().filter(|d| d.severity == "warning").count();
     let error_count = tracker.diagnostics.iter().filter(|d| d.severity == "error").count();
@@ -3956,6 +4056,7 @@ mod tests {
             smt_exclude_dnp: true,
             smt_unit: "mm".into(),
             fab_preset: "jlcpcb".into(),
+            active_preset: "".into(),
             keep_raw_art_files: false,
             create_gerber_zip: true,
             create_full_archive_zip: false,
@@ -4131,6 +4232,7 @@ SUMMARY:
             smt_exclude_dnp: true,
             smt_unit: "mm".into(),
             fab_preset: "jlcpcb".into(),
+            active_preset: "".into(),
             keep_raw_art_files: false,
             create_gerber_zip: true,
             create_full_archive_zip: false,
@@ -4214,6 +4316,7 @@ SUMMARY:
             smt_exclude_dnp: true,
             smt_unit: "mm".into(),
             fab_preset: "allegro_raw".into(),
+            active_preset: "telink".into(),
             keep_raw_art_files: false,
             create_gerber_zip: false,
             create_full_archive_zip: false,
